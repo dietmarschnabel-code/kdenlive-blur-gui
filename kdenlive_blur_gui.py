@@ -233,6 +233,12 @@ def _pip_steps(variant, log, tail):
     steps = [[py, "-m", "pip", "install", "--upgrade", "pip"]]
     if variant == "cpu":
         steps.append([py, "-m", "pip", "install", "torch", "torchvision", "--index-url", "https://download.pytorch.org/whl/cpu"])
+    else:
+        # Explicitly install torch+torchvision from the default PyPI index so that a
+        # previously installed CPU-only build (torch…+cpu) is replaced by the full
+        # CUDA-capable package.  Without this, pip sees that the version is already
+        # satisfied and never swaps in the CUDA variant.
+        steps.append([py, "-m", "pip", "install", "torch", "torchvision"])
     steps.append([py, "-m", "pip", "install", "ultralytics", "opencv-python", "pillow", "openvino"])
     for cmd in steps:
         rc = _run_logged(cmd, log, tail)
@@ -2368,6 +2374,20 @@ class BlurApp:
     def load_yolo_model(self):
         chosen_model = self.model_var.get()
         device_choice = self.device_var.get()
+
+        # Early check: if the user selected CUDA but only the CPU-only PyTorch is installed,
+        # give a clear, actionable error instead of letting it fail deep inside Ultralytics.
+        if device_choice.startswith("cuda"):
+            import torch
+            if not torch.cuda.is_available():
+                raise Exception(
+                    "CUDA was selected but is not available.\n\n"
+                    "The installed PyTorch is a CPU-only build "
+                    "(torch " + torch.__version__ + ").\n\n"
+                    "To fix this, re-run the installer and choose the NVIDIA option:\n"
+                    "  python3 kdenlive_blur_gui.py --install-deps\n\n"
+                    "That will replace the CPU-only PyTorch with the full CUDA build."
+                )
 
         # weights and the OpenVINO export always go to one fixed, writable folder - never into the
         # current working directory (which can be the install folder or the home directory)
