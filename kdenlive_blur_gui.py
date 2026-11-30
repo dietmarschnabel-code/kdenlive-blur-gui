@@ -169,13 +169,20 @@ _INCOMPATIBLE = ("No matching distribution found", "Could not find a version tha
                  "requires a different Python")
 
 
-def _run_logged(cmd, log, tail=None):
+_INSTALL_LOG = os.path.join(_data_dir(), "install.log")
+
+
+def _run_logged(cmd, log, tail=None, logfile=None):
     log("$ " + " ".join(cmd))
+    if logfile is not None:
+        logfile.write("$ " + " ".join(cmd) + "\n")
     env = dict(os.environ, PIP_DISABLE_PIP_VERSION_CHECK="1", PYTHONUNBUFFERED="1")
     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          errors="replace", env=env, creationflags=_NO_WINDOW)
     for line in p.stdout:
         log(line.rstrip())
+        if logfile is not None:
+            logfile.write(line)
         if tail is not None:
             tail.append(line)
             del tail[:-80]                       # keep the last lines to recognise the reason of a failure
@@ -228,22 +235,36 @@ def _venv_runs():
         return False
 
 
-def _pip_steps(variant, log, tail):
+def _pip_steps(variant, log, tail, logfile=None):
     py = _venv_python()
     steps = [[py, "-m", "pip", "install", "--upgrade", "pip"]]
     if variant == "cpu":
         steps.append([py, "-m", "pip", "install", "torch", "torchvision", "--index-url", "https://download.pytorch.org/whl/cpu"])
     else:
-        # Explicitly install torch+torchvision from the default PyPI index so that a
-        # previously installed CPU-only build (torch…+cpu) is replaced by the full
-        # CUDA-capable package.  Without this, pip sees that the version is already
-        # satisfied and never swaps in the CUDA variant.
+        # Force-reinstall torch+torchvision from the default PyPI index.  A previously
+        # installed CPU-only build (torch…+cpu) has the same base version and pip
+        # considers the requirement already satisfied — so we must uninstall it first,
+        # then install the full CUDA-capable package.
+        log("Removing any existing torch/torchvision so the CUDA build can be installed cleanly ...")
+        if logfile:
+            logfile.write("Removing any existing torch/torchvision so the CUDA build can be installed cleanly ...\n")
+        _run_logged([py, "-m", "pip", "uninstall", "-y", "torch", "torchvision", "torchaudio"], log, tail, logfile)
         steps.append([py, "-m", "pip", "install", "torch", "torchvision"])
     steps.append([py, "-m", "pip", "install", "ultralytics", "opencv-python", "pillow", "openvino"])
     for cmd in steps:
-        rc = _run_logged(cmd, log, tail)
+        rc = _run_logged(cmd, log, tail, logfile)
         if rc != 0:
             return rc
+    # Post-install verification: log which torch build was actually installed.
+    try:
+        r = subprocess.run([py, "-c", "import torch; print('torch', torch.__version__, '- CUDA available:', torch.cuda.is_available())"],
+                           capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW)
+        info = r.stdout.strip() or r.stderr.strip()
+        log("Verification: " + info)
+        if logfile:
+            logfile.write("Verification: " + info + "\n")
+    except Exception:
+        pass
     return 0
 
 
@@ -253,6 +274,14 @@ def install_dependencies(variant, log):
     If the packages do not exist for the running Python (very new versions), other installed Python versions are tried;
     a broken environment (e.g. its Python was removed by a system upgrade) is rebuilt."""
     os.makedirs(_data_dir(), exist_ok=True)
+    # Persistent install log file so the user can share it when troubleshooting.
+    try:
+        logfile = open(_INSTALL_LOG, "w", encoding="utf-8", errors="replace", buffering=1)
+        logfile.write("--- %s %s install started %s ---\n" % (APP_NAME, __version__, time.strftime("%Y-%m-%d %H:%M:%S")))
+        logfile.write("variant: %s   Python: %s   platform: %s\n" % (variant, sys.version, platform.platform()))
+        log("Install log: " + _INSTALL_LOG)
+    except OSError:
+        logfile = None
     if os.path.exists(_OK_MARKER):
         os.remove(_OK_MARKER)
     pythons = _find_pythons(log)
@@ -265,20 +294,27 @@ def install_dependencies(variant, log):
             if os.path.exists(VENV_DIR):
                 shutil.rmtree(VENV_DIR, ignore_errors=True)
             log("Creating a private Python environment with Python %s in %s" % (ver, VENV_DIR))
-            if _run_logged([exe, "-m", "venv", VENV_DIR], log) != 0:
+            if _run_logged([exe, "-m", "venv", VENV_DIR], log, logfile=logfile) != 0:
                 tried.append(ver)
                 log("Could not create an environment with Python %s (%s)." % (ver, system_package_hint("venv")))
                 continue
         tail = []
-        if _pip_steps(variant, log, tail) == 0:
+        if _pip_steps(variant, log, tail, logfile) == 0:
             with open(_OK_MARKER, "w", encoding="utf-8") as f:
                 f.write(__version__)
             log("All components installed.")
+            if logfile:
+                logfile.write("--- install finished successfully ---\n")
+                logfile.close()
             return
         tried.append(ver)
         if not any(text in line for line in tail for text in _INCOMPATIBLE):
+            if logfile:
+                logfile.write("--- install FAILED ---\n")
+                logfile.close()
             raise _InstallError("A download or installation step failed (see the log above).\n"
-                                "Check your internet connection, then start the tool again to retry.")
+                                "Check your internet connection, then start the tool again to retry."
+                                + ("\nFull log: " + _INSTALL_LOG if logfile else ""))
         log("Python %s has no matching packages (probably too new) - trying another installed Python ..." % ver)
     raise _InstallError("The components could not be installed with any available Python (tried: %s).\n"
                         "PyTorch usually supports Python 3.10 to 3.13; a brand-new Python has to wait for it.\n"
@@ -454,7 +490,7 @@ if "--install-deps" in sys.argv:
 try:
     import cv2
     from PIL import Image, ImageTk
-    from ultralytics import YOLO
+    from ultralytics import YOLO # type: ignore
 except ImportError as _err:
     _bootstrap_after_import_error(_err)
 
@@ -2378,7 +2414,7 @@ class BlurApp:
         # Early check: if the user selected CUDA but only the CPU-only PyTorch is installed,
         # give a clear, actionable error instead of letting it fail deep inside Ultralytics.
         if device_choice.startswith("cuda"):
-            import torch
+            import torch # type: ignore
             if not torch.cuda.is_available():
                 raise Exception(
                     "CUDA was selected but is not available.\n\n"
@@ -2386,7 +2422,9 @@ class BlurApp:
                     "(torch " + torch.__version__ + ").\n\n"
                     "To fix this, re-run the installer and choose the NVIDIA option:\n"
                     "  python3 kdenlive_blur_gui.py --install-deps\n\n"
-                    "That will replace the CPU-only PyTorch with the full CUDA build."
+                    "That will replace the CPU-only PyTorch with the full CUDA build.\n"
+                    "If the problem persists, check the install log at:\n"
+                    "  " + _INSTALL_LOG
                 )
 
         # weights and the OpenVINO export always go to one fixed, writable folder - never into the
