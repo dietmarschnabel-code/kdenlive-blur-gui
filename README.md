@@ -13,6 +13,12 @@ follows them. Open the copy in Kdenlive, check it, fix what you want by hand, re
 > **Please check the result.** Automatic detection is good but never perfect: people far away,
 > partly hidden or in unusual poses can be missed. Always review the video before you publish it.
 
+## Sample
+
+Here is a sample video showing the auto-blur functionality in action:
+
+![Sample](assets/sample.gif)
+
 ## Features
 
 * **Works on your existing project.** Any number of clips and tracks, already cut and edited.
