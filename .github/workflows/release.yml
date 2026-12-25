@@ -75,7 +75,7 @@ jobs:
           dpkg-deb --info dist/*.deb
           dpkg-deb --contents dist/*.deb
           sudo apt-get install -y ./dist/*.deb
-          python3 -m py_compile /usr/share/kdenlive-blur-gui/kdenlive_blur_gui.py
+          PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile /usr/share/kdenlive-blur-gui/kdenlive_blur_gui.py
           desktop-file-validate /usr/share/applications/kdenlive-blur-gui.desktop
       - uses: actions/upload-artifact@v4
         with:
