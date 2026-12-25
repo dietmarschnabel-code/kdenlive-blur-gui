@@ -1,0 +1,202 @@
+name: Build installers
+
+# Builds the installers for every platform:
+#   Linux    kdenlive-blur-gui_<version>_all.deb  and  kdenlive-blur-gui-<version>-1.<dist>.noarch.rpm
+#   Windows  kdenlive-blur-gui-setup-<version>.exe
+#   macOS    Kdenlive-Auto-Blur-Tool-<version>-macos-arm64.dmg (Apple silicon)  and  ...-macos-x86_64.dmg (Intel)
+#
+# Push a tag like v1.4.0 (it must match __version__ in kdenlive_blur_gui.py): all installers are built and attached to a
+# DRAFT release that you review and publish by hand. "Run workflow" (manual start) only builds the files; they are
+# available as artifacts at the bottom of the run page.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write        # needed to create the release
+
+concurrency:
+  group: build-installers-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Read version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' kdenlive_blur_gui.py)"
+          [ -n "$VERSION" ] || { echo "::error::Could not read __version__ from kdenlive_blur_gui.py"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "App version: $VERSION"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            case "${GITHUB_REF_NAME}" in
+              "v$VERSION"|"v$VERSION-"*) ;;
+              *) echo "::error::The tag ${GITHUB_REF_NAME} does not match __version__ $VERSION in kdenlive_blur_gui.py"; exit 1 ;;
+            esac
+          fi
+
+  test:
+    name: Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the libraries the script imports
+        run: pip install pillow numpy opencv-python-headless pyflakes
+      - name: Undefined names (typos, forgotten imports)
+        run: |
+          python3 -m pyflakes kdenlive_blur_gui.py > pyflakes.txt || true
+          cat pyflakes.txt
+          ! grep -i "undefined name" pyflakes.txt
+      - name: Smoke test
+        run: python3 tests/smoke_test.py
+
+  deb:
+    name: Debian / Ubuntu (.deb)
+    needs: [version, test]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: HOMEPAGE="https://github.com/${GITHUB_REPOSITORY}" sh packaging/linux/build-deb.sh
+      - name: Check the package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils
+          dpkg-deb --info dist/*.deb
+          dpkg-deb --contents dist/*.deb
+          sudo apt-get install -y ./dist/*.deb
+          python3 -m py_compile /usr/share/kdenlive-blur-gui/kdenlive_blur_gui.py
+          desktop-file-validate /usr/share/applications/kdenlive-blur-gui.desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  rpm:
+    name: Fedora (.rpm)
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - name: Install the build tools
+        run: dnf install -y rpm-build desktop-file-utils tar gzip sed git
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          HOMEPAGE="https://github.com/${GITHUB_REPOSITORY}" sh packaging/linux/build-rpm.sh
+          mkdir -p dist
+          cp "$HOME"/rpmbuild/RPMS/noarch/*.rpm dist/
+      - name: Check the package
+        run: |
+          rpm -qpi dist/*.rpm
+          rpm -qpl dist/*.rpm
+          rpm -qp --requires dist/*.rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  windows:
+    name: Windows (setup .exe)
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NSIS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nsis
+      - name: Build
+        run: sh packaging/windows/build-nsis.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }} (.dmg)
+    needs: [version, test]
+    # Both architectures are assembled on the same Apple silicon runner: the build only packs a Python of the target
+    # architecture together with the script. The Intel build is tested through Rosetta (see smoke-test.sh).
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    env:
+      # Optional signing and notarization. Without these secrets the app is only ad-hoc signed.
+      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}                     # Developer ID Application certificate (.p12), base64
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}                 # e.g. Developer ID Application: Your Name (TEAMID)
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}                   # app-specific password
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import the signing certificate (only if configured)
+        if: ${{ env.MACOS_CERTIFICATE != '' && env.MACOS_SIGN_IDENTITY != '' }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/certificate.p12"
+      - name: Build the app and the disk image
+        run: |
+          # no certificate configured: build with the ad-hoc signature only
+          if [ -z "$MACOS_CERTIFICATE" ]; then unset MACOS_SIGN_IDENTITY APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; fi
+          sh packaging/macos/build-macos.sh "${{ matrix.arch }}"
+      - name: Smoke test
+        run: sh packaging/macos/smoke-test.sh "build/macos/${{ matrix.arch }}/Kdenlive Auto-Blur Tool.app" "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-macos-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    # only for tags; a manual start just keeps the artifacts
+    if: ${{ github.ref_type == 'tag' }}
+    needs: [version, deb, rpm, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          ls -la
+          cat SHA256SUMS.txt
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PRE=""
+          case "${GITHUB_REF_NAME}" in *-*) PRE="--prerelease" ;; esac
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Kdenlive Auto-Blur Tool ${{ needs.version.outputs.version }}" \
+            --generate-notes --draft $PRE

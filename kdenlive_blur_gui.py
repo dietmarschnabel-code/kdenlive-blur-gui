@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 Dietmar Schnabel <dietmar.schnabel<at>gmail.com>
+# Copyright (C) 2026 Dietmar Schnabel <dschnabel64@gmail.com>
 #
 # This program is free software: you can redistribute it and/or modify it under the terms of the
 # GNU Affero General Public License as published by the Free Software Foundation, either version 3 of
@@ -10,7 +10,7 @@
 """
 Kdenlive Auto-Blur Tool
 =======================
-Detects, tracks and blurs people and vehicles in video. Main use: open an already cut
+Detects, tracks and blurs people and vehicles - optionally also faces and license plates - in video. Main use: open an already cut
 Kdenlive project, let the tool find the people/vehicles in the parts that are really
 used on the timeline, and write a copy of the project with tracking blur effects added.
 
@@ -18,7 +18,7 @@ Run:            python3 kdenlive_blur_gui.py
 Dry run:        python3 kdenlive_blur_gui.py project.kdenlive [media_folder] [start] [end]
 Repair/install: python3 kdenlive_blur_gui.py --install-deps
 """
-__version__ = "1.0.3"
+__version__ = "1.1.0"
 APP_NAME = "Kdenlive Auto-Blur Tool"
 
 import os
@@ -30,6 +30,10 @@ import platform
 import subprocess
 import shutil
 import traceback
+
+if "--version" in sys.argv[1:]:
+    print("%s %s" % (APP_NAME, __version__))
+    sys.exit(0)
 
 # ======================================================================================
 # Dependency bootstrap - only standard library. If a required component is missing the
@@ -46,6 +50,8 @@ if sys.version_info < MIN_PYTHON:
 def _data_dir():
     if os.name == "nt":
         return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local"), "KdenliveBlurApp")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~/Library/Application Support"), APP_ID)
     return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), APP_ID)
 
 
@@ -109,10 +115,14 @@ def _distro():
 
 def system_package_hint(what):
     """The command a user should run to get a missing system component ('tk', 'venv', 'ffmpeg')."""
-    d = "windows" if os.name == "nt" else _distro()
+    d = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else _distro()
     table = {
         ("tk", "debian"): "sudo apt install python3-tk",
         ("tk", "fedora"): "sudo dnf install python3-tkinter",
+        ("tk", "macos"): "brew install python-tk@3.12   (or use the Python from python.org)",
+        ("venv", "macos"): "install Python 3.12 from https://www.python.org/downloads/macos/ or 'brew install python@3.12'",
+        ("python", "macos"): "install Python 3.12 from https://www.python.org/downloads/macos/ or 'brew install python@3.12 python-tk@3.12'",
+        ("ffmpeg", "macos"): "brew install ffmpeg",
         ("tk", "windows"): "run the Python installer from python.org again (Modify) and tick 'tcl/tk and IDLE'",
         ("venv", "debian"): "sudo apt install python3-venv",
         ("venv", "fedora"): "sudo dnf install python3",
@@ -238,7 +248,7 @@ def _venv_runs():
 def _pip_steps(variant, log, tail, logfile=None):
     py = _venv_python()
     steps = [[py, "-m", "pip", "install", "--upgrade", "pip"]]
-    if variant == "cpu":
+    if variant == "cpu" and sys.platform != "darwin":      # on macOS the standard wheels are the right (and small) ones
         steps.append([py, "-m", "pip", "install", "torch", "torchvision", "--index-url", "https://download.pytorch.org/whl/cpu"])
     else:
         # Force-reinstall torch+torchvision from the default PyPI index.  A previously
@@ -341,15 +351,18 @@ def _installer_gui(reason):
     root.title(APP_NAME + " - install required components")
     root.geometry("680x470")
     result = {"ok": False}
-    variant = _tk.StringVar(value="cpu")
+    variant = _tk.StringVar(value="default" if sys.platform == "darwin" else "cpu")
     q = queue.Queue()
     frm = _ttk.Frame(root, padding=14)
     frm.pack(fill="both", expand=True)
     _ttk.Label(frm, text=_EXPLAIN % (reason, VENV_DIR), justify="left", wraplength=640).pack(anchor="w")
     choice = _ttk.Frame(frm)
     choice.pack(anchor="w", pady=10)
-    _ttk.Radiobutton(choice, text="CPU / Intel GPU through OpenVINO (recommended, smaller download)", variable=variant, value="cpu").pack(anchor="w")
-    _ttk.Radiobutton(choice, text="NVIDIA GPU: standard PyTorch from PyPI (very large download on Linux)", variable=variant, value="default").pack(anchor="w")
+    if sys.platform == "darwin":
+        _ttk.Radiobutton(choice, text="PyTorch for macOS (Apple GPU through Metal, or CPU)", variable=variant, value="default").pack(anchor="w")
+    else:
+        _ttk.Radiobutton(choice, text="CPU / Intel GPU through OpenVINO (recommended, smaller download)", variable=variant, value="cpu").pack(anchor="w")
+        _ttk.Radiobutton(choice, text="NVIDIA GPU: standard PyTorch from PyPI (very large download on Linux)", variable=variant, value="default").pack(anchor="w")
     log_box = _tk.Text(frm, height=10, state="disabled", wrap="none")
     bar = _ttk.Progressbar(frm, mode="indeterminate")
     buttons = _ttk.Frame(frm)
@@ -417,7 +430,7 @@ def _installer_console(reason):
     print(_EXPLAIN % (reason, VENV_DIR))
     if input("\nInstall now? [Y/n] ").strip().lower() in ("n", "no"):
         return False
-    v = input("PyTorch build: [1] CPU / Intel GPU (recommended)  [2] NVIDIA / PyPI default (large)  > ").strip()
+    v = "2" if sys.platform == "darwin" else input("PyTorch build: [1] CPU / Intel GPU (recommended)  [2] NVIDIA / PyPI default (large)  > ").strip()
     try:
         install_dependencies("default" if v == "2" else "cpu", print)
     except _InstallError as e:
@@ -489,6 +502,7 @@ if "--install-deps" in sys.argv:
 
 try:
     import cv2
+    import numpy as np                  # installed together with OpenCV
     from PIL import Image, ImageTk
     from ultralytics import YOLO # type: ignore
 except ImportError as _err:
@@ -513,12 +527,6 @@ TRACKER_SERVICE = "opencv.tracker"
 BLUR_TYPE_VALUES = {"Median Blur": "0", "Gaussian Blur": "1", "Pixalate": "2", "Opaque Fill": "3"}
 GROUPS_PROP = "kdenlive:sequenceproperties.groups"
 
-# Time strings are written 0.25 frame "late". MLT converts clock strings to
-# frames with its own rounding, and we do not want a split point to land one
-# frame early/late depending on that rounding (would create a 1-frame gap or
-# overlap between neighbouring pieces). 0.25 frame is safe for round() and floor().
-SUB_FRAME_BIAS = 0.25
-
 _CLOCK_RE = re.compile(r"^(\d+):(\d+):(\d+(?:\.\d+)?)$")
 
 
@@ -528,7 +536,7 @@ class ProjectError(Exception):
 
 class Options:
     def __init__(self, blur_strength=20, blur_type="Pixalate", kdenlive_id="opencv.tracker",
-                 existing="keep", merge_gap=15, split_audio=True, thin_pct=4.0):
+                 existing="keep", merge_gap=15, split_audio=True, thin_pct=4.0, interpolation="linear"):
         self.blur_strength = int(blur_strength)
         self.blur_type_val = BLUR_TYPE_VALUES.get(blur_type, "2")
         self.kdenlive_id = (kdenlive_id or "").strip() or "opencv.tracker"
@@ -540,6 +548,8 @@ class Options:
         self.split_audio = bool(split_audio)
         # keyframe thinning: drop keyframes the interpolation reproduces within this % of the object size (0 = keep all)
         self.thin_pct = float(thin_pct)
+        # keyframe interpolation: "linear" = straight between two keyframes (exact), "smooth" = spline as in versions up to 1.4.0
+        self.linear_kf = (interpolation != "smooth")
 
 
 def _prop(el, name, default=None):
@@ -642,7 +652,6 @@ class KdenliveProject:
         self.width = int(prof.get("width", 0))
         self.height = int(prof.get("height", 0))
         self.media_root = self.root.get("root") or ""
-        self.parse_mode = "floor"       # MLT truncates clock strings to whole frames (verified against the group positions in real Kdenlive projects); the self-test also tries "round"
         self.by_id = {}
         for el in self.root:
             if el.get("id"):
@@ -652,19 +661,23 @@ class KdenliveProject:
 
     # ------------------------------------------------------------------ time
     def parse_time(self, s):
+        """Time string of the project -> frame number, computed EXACTLY like MLT, Kdenlive's engine
+        (mlt_property.c, time_clock_to_frames): hours and minutes are cut off separately, the seconds are rounded.
+        Plain "seconds x fps" differs by one frame for many positions of a 29.97 / 59.94 fps project."""
         s = (s or "").strip()
         if not s:
             return 0
         m = _CLOCK_RE.match(s)
-        frames = (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) * self.fps if m else float(s)
-        return int(math.floor(frames + 0.5)) if self.parse_mode == "round" else int(math.floor(frames))
+        if not m:
+            return int(float(s))                               # already a frame number
+        return int(math.floor(self.fps * int(m.group(1)) * 3600) + math.floor(self.fps * int(m.group(2)) * 60)
+                   + round(self.fps * float(m.group(3))))
 
     def frame_to_tc(self, f):
-        ms = int(round((f + SUB_FRAME_BIAS) * 1000.0 * self.fps_den / self.fps_num))
-        h, rem = divmod(ms, 3600000)
-        m, rem = divmod(rem, 60000)
-        s, msec = divmod(rem, 1000)
-        return "%02d:%02d:%02d.%03d" % (h, m, s, msec)
+        """What the tool writes into the project (keyframes, clip in/out): the plain FRAME NUMBER. MLT accepts it
+        everywhere and there is nothing to convert - clock strings computed here were applied one frame early in parts
+        of long clips (e.g. the whole 10th minute of a 29.97 fps file)."""
+        return str(int(f))
 
     # ------------------------------------------------------------- structure
     def _find_sequence(self):
@@ -736,17 +749,56 @@ class KdenliveProject:
         return out
 
     def locate(self, raw_path, media_dir=None):
+        """Finds a source video. Order: the path stored in the project, the optional media folder, then - automatically -
+        the folder of the project file, a folder where an earlier video was found, and the sub-folders of the project
+        folder. Returns the best guess if nothing is found (the caller reports it as missing)."""
+        base = os.path.basename(raw_path)
+        proj_dir = os.path.dirname(os.path.abspath(self.path))
         cands = []
         if os.path.isabs(raw_path):
             cands.append(raw_path)
         else:
             cands.append(os.path.join(self.media_root, raw_path))
         if media_dir:
-            cands.append(os.path.join(media_dir, os.path.basename(raw_path)))
+            cands.append(os.path.join(media_dir, base))
+        guess = cands[-1]
+        if not media_dir and not os.path.isabs(raw_path):
+            guess = os.path.join(proj_dir, raw_path)               # reported as missing: where it should be
+        if not os.path.isabs(raw_path):
+            cands.append(os.path.join(proj_dir, raw_path))      # relative to the project file, not to the folder stored in it
+        cands.append(os.path.join(proj_dir, base))
+        found_dirs = self.__dict__.setdefault("_found_dirs", [])
+        cands += [os.path.join(d, base) for d in found_dirs]
         for c in cands:
             if os.path.exists(c):
+                d = os.path.dirname(os.path.abspath(c))
+                if d not in found_dirs:
+                    found_dirs.append(d)
                 return c
-        return cands[-1]    # best guess, caller reports it as missing
+        hit = self._find_below(proj_dir, base)
+        if hit:
+            d = os.path.dirname(hit)
+            if d not in found_dirs:
+                found_dirs.append(d)
+            return hit
+        return guess
+
+    def _find_below(self, top, base, max_depth=2, max_dirs=2000):
+        """Looks for a file name in the sub-folders of the project folder (two levels deep, hidden folders skipped)."""
+        index = self.__dict__.get("_below_index")
+        if index is None:
+            index, count = {}, 0
+            top_depth = top.rstrip(os.sep).count(os.sep)
+            for dirpath, dirnames, filenames in os.walk(top):
+                depth = dirpath.rstrip(os.sep).count(os.sep) - top_depth
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")] if depth < max_depth else []
+                for fn in filenames:
+                    index.setdefault(fn, os.path.join(dirpath, fn))
+                count += 1
+                if count >= max_dirs:
+                    break
+            self._below_index = index
+        return index.get(base)
 
     @staticmethod
     def _tracker_filters(entry_el):
@@ -817,25 +869,29 @@ class KdenliveProject:
                 n = max(n, int(m.group(1)))
         return n
 
-    def _new_filter(self, coords, b_start, b_end, opts):
+    def _new_filter(self, coords, b_start, b_end, opts, linear=False):
         """One opencv.tracker filter for one tracked object inside [b_start, b_end]."""
         self._fid += 1
         tc = self.frame_to_tc
         coords = sorted(coords, key=lambda c: c[0])
         dense = len(coords)
-        coords = thin_keyframes(coords, opts.thin_pct)
+        coords = thin_keyframes(coords, opts.thin_pct, smooth=not linear)
         self._kf_dense += dense
         self._kf_kept += len(coords)
         first_f, last_f = coords[0][0], coords[-1][0]
+        # Smooth ('$') keyframes are splines that also look at the NEIGHBOURING keyframes - including the invisible
+        # "0 0 0 0" ones. Next to them a long segment bends far off its path (a small plate is missed by 100 px). Small,
+        # fast faces/plates therefore use plain linear keyframes ('=') that only depend on their two end points.
+        vis_t, hid_t = ("", "") if linear else ("$", "&")
         parts = []
         if first_f > b_start:
-            parts.append("%s&=0 0 0 0" % tc(b_start))
+            parts.append("%s%s=0 0 0 0" % (tc(b_start), hid_t))
             if first_f - 1 > b_start:
-                parts.append("%s&=0 0 0 0" % tc(first_f - 1))
+                parts.append("%s%s=0 0 0 0" % (tc(first_f - 1), hid_t))
         for f, x, y, w, h in coords:
-            parts.append("%s$=%d %d %d %d" % (tc(f), x, y, w, h))
+            parts.append("%s%s=%d %d %d %d" % (tc(f), vis_t, x, y, w, h))
         if last_f < b_end:
-            parts.append("%s&=0 0 0 0" % tc(last_f + 1))
+            parts.append("%s%s=0 0 0 0" % (tc(last_f + 1), hid_t))
         flt = ET.Element("filter", {"id": "filter%d" % self._fid})
         for name, val in (("shape_width", "0"), ("steps", "5"), ("algo", "MEDIANFLOW"),
                           ("mlt_service", TRACKER_SERVICE), ("kdenlive_id", opts.kdenlive_id),
@@ -867,7 +923,18 @@ class KdenliveProject:
         for i, el in enumerate(new_els):
             playlist.insert(idx + i, el)
 
-    def apply_tracks(self, tracks_by_path, opts, media_dir=None, window=None):
+    def _fit_to_profile(self, coords, src_w, src_h):
+        """Boxes are detected in the pixels of the SOURCE video, but Kdenlive's tracker effect works in PROJECT pixels.
+        If the clip is not the same size as the project (e.g. 4K footage in a 1080p project) the boxes are converted
+        (scaled to fit, centred - the way Kdenlive shows a clip of another size). Returns (coords, converted)."""
+        if not (src_w and src_h and self.width and self.height) or (src_w, src_h) == (self.width, self.height):
+            return coords, False
+        k = min(self.width / float(src_w), self.height / float(src_h))
+        ox, oy = (self.width - src_w * k) / 2.0, (self.height - src_h * k) / 2.0
+        return [(f, int(round(x * k + ox)), int(round(y * k + oy)), max(1, int(round(w * k))), max(1, int(round(h * k))))
+                for f, x, y, w, h in coords], True
+
+    def apply_tracks(self, tracks_by_path, opts, media_dir=None, window=None, sizes_by_path=None):
         """tracks_by_path: {abs_path: {track_key: [(frame, x, y, w, h), ...]}}  (source frames).
         window: optional (first_frame, last_frame_or_None) on the timeline - only that part is edited.
         Returns a stats dict. The project is modified in memory; call save()."""
@@ -897,9 +964,15 @@ class KdenliveProject:
             e.path = self.locate(e.raw_path, media_dir)
             trk = tracks_by_path.get(e.path) or tracks_by_path.get(e.raw_path) or {}
             mine = {}
+            sz = (sizes_by_path or {}).get(e.path) or (sizes_by_path or {}).get(e.raw_path)
             for key, coords in trk.items():
                 sub = [c for c in coords if lo <= c[0] <= hi]
                 if sub:
+                    if sz:
+                        sub, conv = self._fit_to_profile(sub, sz[0], sz[1])
+                        if conv:
+                            self.warnings.append("%s is %dx%d but the project is %dx%d - the boxes were converted to project pixels."
+                                                 % (os.path.basename(e.path), sz[0], sz[1], self.width, self.height))
                     mine[key] = sub
             if not mine:
                 stats["no_detections"] += 1
@@ -912,8 +985,8 @@ class KdenliveProject:
             if foreign:
                 # other effects on the clip: do not cut it, just add the trackers on top
                 stats["whole_clip_mode"] += 1
-                for coords in mine.values():
-                    e.el.append(self._new_filter(coords, e.in_f, e.out_f, opts))
+                for key, coords in mine.items():
+                    e.el.append(self._new_filter(coords, e.in_f, e.out_f, opts, linear=opts.linear_kf or _is_privacy_key(key)))
                     stats["filters"] += 1
                 _set_prop(e.el, "kdenlive:activeeffect", "0")
                 stats["processed"] += 1
@@ -931,10 +1004,10 @@ class KdenliveProject:
                 el = self._clone_piece(e.el, s, t, i == 0, i == len(pieces) - 1)
                 if has:
                     _set_prop(el, "kdenlive:activeeffect", "0")
-                    for coords in mine.values():
+                    for key, coords in mine.items():
                         sub = [c for c in coords if s <= c[0] <= t]
                         if sub:
-                            el.append(self._new_filter(sub, s, t, opts))
+                            el.append(self._new_filter(sub, s, t, opts, linear=opts.linear_kf or _is_privacy_key(key)))
                             stats["filters"] += 1
                 new_els.append(el)
             self._replace(e.playlist, e.el, new_els)
@@ -1398,11 +1471,24 @@ def extend_tails(track_history, tail_frames):
     """Repeat each track's last box for tail_frames frames (same behaviour as the original tool)."""
     if tail_frames <= 0:
         return
-    for coords in track_history.values():
+    for key, coords in track_history.items():
         if not coords:
             continue
         coords.sort(key=lambda c: c[0])
         lf, lx, ly, lw, lh = coords[-1]
+        m = re.match(r"^(?:r\d+_)?([A-Za-z]+)_\d+$", key)
+        if m and m.group(1).lower() in _STRICT_KINDS:
+            # small, fast boxes: a frozen copy would stay behind while the face moves on, so the tail is short
+            # and follows the last movement
+            n = min(tail_frames, 2)
+            vx = vy = 0.0
+            if len(coords) >= 2:
+                k0 = max(0, len(coords) - 4)
+                span = float(lf - coords[k0][0]) or 1.0
+                vx, vy = (lx - coords[k0][1]) / span, (ly - coords[k0][2]) / span
+            for k in range(1, n + 1):
+                coords.append((lf + k, max(0, int(round(lx + vx * k))), max(0, int(round(ly + vy * k))), lw, lh))
+            continue
         for k in range(1, tail_frames + 1):
             coords.append((lf + k, lx, ly, lw, lh))
 
@@ -1410,6 +1496,16 @@ def extend_tails(track_history, tail_frames):
 # ---- Track post-processing: join fragments of one object, fill holes, thin out keyframes -----------------
 # A "track" is a list of (frame, x, y, w, h); track_history maps a key like "r2_person_17" -> track.
 _TRACK_KEY = re.compile(r"^(?P<prefix>r\d+_)?(?P<cls>[A-Za-z]+)_(?P<id>\d+)$")
+# Faces and plates are small and often close to the next one (two cyclists behind each other): joining two tracks
+# or bridging a gap by interpolation across a longer distance would drag a box through empty space ("ghost boxes").
+# So for these kinds the gap is short and the two ends must fit together closely.
+_STRICT_KINDS = ("face", "plate", "carplate", "carface")      # carplate / carface = found INSIDE a tracked vehicle
+
+
+def _is_privacy_key(key):
+    m = _TRACK_KEY.match(key)
+    return bool(m) and m.group("cls").lower() in _STRICT_KINDS
+_STRICT_GAPS = {"face": 6, "plate": 6, "carplate": 15, "carface": 10}      # a plate inside a vehicle track is known to belong to that car
 
 
 def _lerp_boxes(a, b, frame):
@@ -1418,7 +1514,26 @@ def _lerp_boxes(a, b, frame):
     return (frame,) + tuple(int(round(a[i] + t * (b[i] - a[i]))) for i in (1, 2, 3, 4))
 
 
-def _link_cost(ca, cb, gap):
+def _motion_error(ca, b, gap):
+    """How far (in object sizes) box b lies from where the track 'ca' should be 'gap' frames after its end, if it
+    keeps its recent speed. Not capped: a plate of a passing car moves several box widths during a short gap."""
+    a = ca[-1]
+    k = max(0, len(ca) - 4)
+    span = float(a[0] - ca[k][0]) or 1.0
+    acx, acy = a[1] + a[3] / 2.0, a[2] + a[4] / 2.0
+    vx = (acx - (ca[k][1] + ca[k][3] / 2.0)) / span if len(ca) >= 2 else 0.0
+    vy = (acy - (ca[k][2] + ca[k][4] / 2.0)) / span if len(ca) >= 2 else 0.0
+    n = gap + 1
+    size = float(max(a[3], a[4], b[3], b[4], 1))
+    return math.hypot(acx + vx * n - (b[1] + b[3] / 2.0), acy + vy * n - (b[2] + b[4] / 2.0)) / size
+
+
+# how closely the continuation has to fit, per kind: a face may stand right next to another face (strict), the box
+# of a license plate may bridge a bit more - a short stretch of box over empty road is harmless, an uncovered plate is not
+_STRICT_TOL = {"face": (0.4, 0.08, 0.08), "plate": (0.6, 0.2, 0.45), "carplate": (2.0, 0.4, 0.4), "carface": (1.0, 0.2, 0.3)}
+
+
+def _link_cost(ca, cb, gap, strict=False):
     """How well does track cb continue track ca after 'gap' missing frames? None = does not fit."""
     a = ca[-1]
     if gap < 0:                                     # B starts while A still has a few frames: compare at B's start
@@ -1443,7 +1558,15 @@ def _link_cost(ca, cb, gap):
     d = min(dist, pred) / size
     g = max(gap, 0)
     area_ratio = (max(a[3], 1) * max(a[4], 1)) / float(max(b[3], 1) * max(b[4], 1))
-    if d > 0.5 + 0.03 * g or not (0.33 <= area_ratio <= 3.0):
+    if strict:
+        base, per, per_single = _STRICT_TOL.get(strict, (0.4, 0.08, 0.08))
+        if len(ca) < 2:                                   # seen only once: no speed known, allow for movement during the gap
+            per = per_single
+        err = min(d, _motion_error(ca, cb[0], gap) if gap >= 0 else d)
+        if err > base + per * g or not (0.35 <= area_ratio <= 2.8):
+            return None
+        return err + 0.1 * abs(math.log(area_ratio)) + 0.01 * g
+    elif d > 0.5 + 0.03 * g or not (0.33 <= area_ratio <= 3.0):
         return None
     return d + 0.1 * abs(math.log(area_ratio)) + 0.01 * g
 
@@ -1468,20 +1591,22 @@ def consolidate_tracks(track_history, max_gap=20, max_overlap=3, conf=None):
         groups.setdefault(grp, []).append(key)
 
     pairs = []
-    for keys in groups.values():
+    for grp, keys in groups.items():
+        strict = grp[1] if grp[1] in _STRICT_KINDS else False
+        gap_limit = min(max_gap, _STRICT_GAPS.get(strict, 6)) if strict else max_gap
         keys.sort(key=lambda k: track_history[k][0][0])
         starts = [track_history[k][0][0] for k in keys]
         for a in keys:
             ca = track_history[a]
             end_a = ca[-1][0]
             lo = bisect.bisect_left(starts, end_a + 1 - max_overlap)
-            hi = bisect.bisect_right(starts, end_a + 1 + max_gap)
+            hi = bisect.bisect_right(starts, end_a + 1 + gap_limit)
             for b in keys[lo:hi]:
                 cb = track_history[b]
                 if b == a or cb[0][0] <= ca[0][0]:
                     continue
                 gap = cb[0][0] - end_a - 1
-                cost = _link_cost(ca, cb, gap)
+                cost = _link_cost(ca, cb, gap, strict)
                 if cost is not None:
                     pairs.append((cost, a, b))
     pairs.sort()
@@ -1512,11 +1637,22 @@ def consolidate_tracks(track_history, max_gap=20, max_overlap=3, conf=None):
         track_history[head] = merged
     # fill small holes inside every track as well (frames the detector missed for a moment)
     for key, coords in track_history.items():
+        m = _TRACK_KEY.match(key)
+        strict = m.group("cls").lower() if (m and m.group("cls").lower() in _STRICT_KINDS) else False
+        limit = min(max_gap, _STRICT_GAPS.get(strict, 6)) if strict else max_gap
         out = [coords[0]] if coords else []
         for c in coords[1:]:
             gap = c[0] - out[-1][0] - 1
-            if 0 < gap <= max_gap:
-                out.extend(_lerp_boxes(out[-1], c, f) for f in range(out[-1][0] + 1, c[0]))
+            if 0 < gap <= limit:
+                a = out[-1]
+                size = float(max(a[3], a[4], c[3], c[4], 1))
+                jump = math.hypot((a[1] + a[3] / 2.0) - (c[1] + c[3] / 2.0), (a[2] + a[4] / 2.0) - (c[2] + c[4] / 2.0)) / size
+                base, per, per_single = _STRICT_TOL.get(strict, (0.4, 0.08, 0.08)) if strict else (0, 0, 0)
+                if len(out) < 2:
+                    per = per_single
+                # bridge only if the box moved plausibly (steadily or at the speed it had) - a bigger jump = another object
+                if not strict or min(jump, _motion_error(out, c, gap)) <= base + per * gap:
+                    out.extend(_lerp_boxes(a, c, f) for f in range(a[0] + 1, c[0]))
             out.append(c)
         track_history[key] = out
     return joins
@@ -1555,7 +1691,56 @@ def confirm_tracks(track_history, track_conf, min_best=0.0, min_len=0):
     return removed
 
 
-def thin_keyframes(coords, pct, max_span=60):
+def extend_heads(track_history, head_frames):
+    """Adds boxes BEFORE the first detection of every track. The tracker confirms a new object one frame late, and the
+    detector often misses an object in its very first frame(s) (e.g. at the start of a clip), so the blur would start a
+    frame or two too late. The new boxes follow the first movement backwards (like extend_tails does forwards)."""
+    if head_frames <= 0:
+        return
+    for key, coords in track_history.items():
+        if not coords:
+            continue
+        coords.sort(key=lambda c: c[0])
+        f0, x0, y0, w0, h0 = coords[0]
+        n = head_frames
+        m = re.match(r"^(?:r\d+_)?([A-Za-z]+)_\d+$", key)
+        if m and m.group(1).lower() in _STRICT_KINDS:
+            n = min(n, 2)                                         # small, fast boxes: keep it short
+        vx = vy = 0.0
+        if len(coords) >= 2:
+            k = min(3, len(coords) - 1)
+            span = float(coords[k][0] - f0) or 1.0
+            vx, vy = (coords[k][1] - x0) / span, (coords[k][2] - y0) / span
+        new = []
+        for k in range(1, n + 1):
+            if f0 - k < 0:
+                break
+            new.append((f0 - k, max(0, int(round(x0 - vx * k))), max(0, int(round(y0 - vy * k))), w0, h0))
+        coords[:0] = sorted(new)
+
+
+def split_track_gaps(track_history, max_gap, kinds=("bigvehicle",)):
+    """Splits a track whose detections have a hole longer than max_gap frames into separate tracks (one Kdenlive effect
+    each). Used for vehicles that are only blurred while they are large: a vehicle that is big, small, big again must not
+    get a box that glides through the time in between."""
+    for key in list(track_history):
+        m = _TRACK_KEY.match(key)
+        if not m or m.group("cls").lower() not in kinds or not track_history[key]:
+            continue
+        coords = sorted(track_history[key])
+        segs = [[coords[0]]]
+        for c in coords[1:]:
+            if c[0] - segs[-1][-1][0] - 1 > max_gap:
+                segs.append([c])
+            else:
+                segs[-1].append(c)
+        if len(segs) > 1:
+            del track_history[key]
+            for i, seg in enumerate(segs):
+                track_history["%s%s_%d" % (m.group("prefix") or "", m.group("cls"), int(m.group("id")) * 100 + i)] = seg
+
+
+def thin_keyframes(coords, pct, max_span=60, smooth=True):
     """Removes keyframes that the interpolation between their neighbours reproduces within 'pct' percent of the
     object's size (at least 2 px) - checked for straight AND smooth interpolation. Steady movement then needs only
     a few keyframes. pct <= 0 keeps every keyframe."""
@@ -1590,7 +1775,7 @@ def thin_keyframes(coords, pct, max_span=60):
         stack.append((i, split))
         stack.append((split, j))
 
-    for _ in range(n):                             # 2) make sure the SMOOTH curve through the kept points is close too
+    for _ in range(n if smooth else 0):            # 2) make sure the SMOOTH curve through the kept points is close too
         kept = [coords[k] for k in range(n) if keep[k]]
         worst, worst_k = 1.0, None
         for k in range(n):
@@ -1638,7 +1823,8 @@ def plan_cli(argv):
     return 0
 
 
-ka = types.SimpleNamespace(KdenliveProject=KdenliveProject, Options=Options, extend_tails=extend_tails,
+ka = types.SimpleNamespace(KdenliveProject=KdenliveProject, Options=Options, extend_tails=extend_tails, extend_heads=extend_heads,
+                           split_track_gaps=split_track_gaps,
                            consolidate_tracks=consolidate_tracks, thin_keyframes=thin_keyframes, confirm_tracks=confirm_tracks,
                            parse_user_time=parse_user_time, format_clock=format_clock)
 # ======================================================================================
@@ -1649,6 +1835,527 @@ MERGE_MODES = (MERGE_BY_TIME, MERGE_PAIR)             # the first one is the def
 MERGE_AUTO = "(match by file name)"
 MERGE_ALL_VIDEOS = "(all videos)"
 MERGE_ALL_TRACKS = "all video tracks"
+
+
+# ======================================================================================
+# Optional privacy detectors: faces (OpenCV YuNet, MIT) and license plates (YOLO11n plate model).
+# They run next to - or instead of - the normal person/vehicle detection and write into the same
+# track_history, so joining, filtering, keyframe thinning and the Kdenlive export work unchanged.
+# No OCR is done and no plate text is ever stored: only rectangles.
+# ======================================================================================
+FACE_MODEL_NAME = "face_detection_yunet_2023mar.onnx"
+PLATE_MODEL_NAME = "license-plate-finetune-v1n.pt"
+PRIVACY_MODEL_URLS = {
+    FACE_MODEL_NAME: "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
+    PLATE_MODEL_NAME: "https://huggingface.co/morsetechlab/yolov11-license-plate-detection/resolve/main/license-plate-finetune-v1n.pt",
+}
+
+
+def ensure_privacy_model(name, status=None):
+    """Path of an optional detection model; downloads it into MODELS_DIR on first use."""
+    from urllib.request import Request, urlopen
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    dest = os.path.join(MODELS_DIR, name)
+    if os.path.exists(dest) and os.path.getsize(dest) > 100_000:
+        return dest
+    if status:
+        status(f"Status: Downloading {name} (first use only, needs internet)...")
+    tmp = dest + ".part"
+    try:
+        req = Request(PRIVACY_MODEL_URLS[name], headers={"User-Agent": "Mozilla/5.0"})
+        with urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f, 1024 * 1024)
+        if os.path.getsize(tmp) < 100_000:
+            raise Exception("the downloaded file is too small")
+        os.replace(tmp, dest)
+    except Exception as e:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise Exception(f"Could not download the model {name}:\n{e}\n\nDownload it manually from\n{PRIVACY_MODEL_URLS[name]}\n"
+                        f"and put it into:\n{MODELS_DIR}")
+    return dest
+
+
+def _load_plate_model(path, device, imgsz, status=None):
+    """Loads the plate model. On Intel hardware (device 'intel:gpu' / 'intel:npu' / 'intel:cpu') it is exported to OpenVINO
+    once per input size, like the main model, so it runs on the Intel GPU. Returns (model, device_to_predict_on)."""
+    dev = str(device)
+    if dev.startswith("intel:"):
+        try:
+            # Ultralytics recognises an OpenVINO model by the folder NAME: it has to end in "_openvino_model", otherwise the
+            # model is treated like a PyTorch model and the Intel device name fails with "Invalid XPU 'device=xpu'".
+            base = "%s_ov%d" % (os.path.splitext(path)[0], int(imgsz))
+            ov, old = base + "_openvino_model", base            # 'old' = the folder name of versions 1.2.0 / 1.2.1
+            if not os.path.exists(ov) and os.path.isdir(old):
+                os.rename(old, ov)
+            if not os.path.exists(ov):
+                if status:
+                    status("Status: Exporting the license plate model to OpenVINO for Intel hardware (first use only)...")
+                out = YOLO(path).export(format="openvino", half=True, imgsz=int(imgsz))
+                shutil.move(str(out), ov)
+            return YOLO(ov, task="detect"), dev
+        except Exception as e:
+            print("[plates] OpenVINO export failed, using the CPU instead: %s" % e)
+    if dev.startswith(("cuda", "mps")):
+        return YOLO(path, task="detect"), dev
+    return YOLO(path, task="detect"), "cpu"
+
+
+class _BoxTracker:
+    """Small tracker for the face/plate detectors (they deliver boxes without IDs).
+    Faces and plates move FAST: a plate of a passing car can jump more than its own width from one frame to the next, so
+    plain overlap does not work. Each track therefore remembers its speed and the next box is looked for where the object
+    should be. 'fresh_gate' is how far (in object sizes) a track seen only once may jump. A track that was seen in the
+    previous frame may be matched generously (a wrong match then only makes the box jump - nothing is interpolated over
+    it); after a gap the match must be close to the predicted position, so a NEW face never inherits a lost one."""
+    def __init__(self, max_age=5, fresh_gate=1.5, gap_gate=0.5, single_gate=0.4, single_per=0.0):
+        self.max_age, self.fresh_gate, self.gap_gate, self.next_id, self.tracks = max_age, fresh_gate, gap_gate, 1, {}
+        self.single_gate, self.single_per = single_gate, single_per      # a track seen only ONCE has no speed yet: after a gap it may be this far away
+
+    @staticmethod
+    def _iou(a, b):
+        x1, y1, x2, y2 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0, x2 - x1) * max(0, y2 - y1)
+        union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+        return inter / union if union > 0 else 0.0
+
+    def _score(self, tr, b):
+        a = tr["box"]
+        area_a, area_b = max(1, (a[2] - a[0]) * (a[3] - a[1])), max(1, (b[2] - b[0]) * (b[3] - b[1]))
+        if not 0.35 <= area_a / float(area_b) <= 2.8:          # a different object has a different size
+            return 0.0
+        n = tr["age"] + 1                                       # frames since the track was last seen
+        size = float(max(a[2] - a[0], a[3] - a[1], b[2] - b[0], b[3] - b[1], 1))
+        bx, by = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+        lx, ly = (a[0] + a[2]) / 2.0, (a[1] + a[3]) / 2.0
+        d_last = math.hypot(bx - lx, by - ly) / size
+        d_pred = math.hypot(bx - (lx + tr["vx"] * n), by - (ly + tr["vy"] * n)) / size
+        if tr["age"] == 0:                                      # seen in the previous frame
+            if tr["hits"] >= 2:
+                ok = d_pred <= 1.0 or self._iou(a, b) >= 0.3          # objects accelerate: a passing car's plate speeds up a lot
+            else:
+                ok = d_last <= self.fresh_gate
+            d = min(d_pred, d_last) if tr["hits"] >= 2 else d_last
+            return (3.0 - d) if ok else 0.0
+        ok = (d_pred <= self.gap_gate + 0.1 * tr["age"]) if tr["hits"] >= 2 else (d_last <= self.single_gate + self.single_per * tr["age"])
+        return (2.0 - d_pred) if ok else 0.0
+
+    def update(self, boxes):
+        """boxes: list of (x1, y1, x2, y2) -> list of track IDs, same order."""
+        cand = sorted(((self._score(tr, b), tid, i) for tid, tr in self.tracks.items() for i, b in enumerate(boxes)), reverse=True)
+        ids, used = [None] * len(boxes), set()
+        for sc, tid, i in cand:
+            if sc <= 0 or ids[i] is not None or tid in used:
+                continue
+            ids[i] = tid
+            used.add(tid)
+        for i, b in enumerate(boxes):
+            if ids[i] is None:
+                ids[i] = self.next_id
+                self.next_id += 1
+                self.tracks[ids[i]] = {"box": b, "age": 0, "vx": 0.0, "vy": 0.0, "hits": 1}
+                continue
+            tr = self.tracks[ids[i]]
+            n = tr["age"] + 1
+            dx = ((b[0] + b[2]) - (tr["box"][0] + tr["box"][2])) / 2.0 / n
+            dy = ((b[1] + b[3]) - (tr["box"][1] + tr["box"][3])) / 2.0 / n
+            tr["vx"], tr["vy"] = (dx, dy) if tr["hits"] < 2 else (0.5 * tr["vx"] + 0.5 * dx, 0.5 * tr["vy"] + 0.5 * dy)
+            tr["box"], tr["age"], tr["hits"] = b, 0, tr["hits"] + 1
+        for tid in list(self.tracks):
+            if tid not in used and tid not in ids:
+                self.tracks[tid]["age"] += 1
+                if self.tracks[tid]["age"] > self.max_age:
+                    del self.tracks[tid]
+        return ids
+
+
+class _YuNetOpenVINO:
+    """The same YuNet face model as OpenCV's FaceDetectorYN, but run directly by OpenVINO so that it can use the Intel GPU
+    (the pip version of OpenCV has no OpenVINO backend). The model is reshaped once to the video size (a multiple of 32);
+    the outputs are decoded and filtered with the same steps as OpenCV does (strides 8/16/32, score = sqrt(cls*obj), NMS)."""
+    STRIDES = (8, 16, 32)
+
+    def __init__(self, onnx_path, device, score_thr, nms_thr=0.3, top_k=5000, max_side=1920):
+        import openvino as ov
+        self.ov, self.path = ov, onnx_path
+        self.core = ov.Core()
+        self.device = {"intel:gpu": "GPU", "intel:npu": "NPU", "intel:cpu": "CPU"}.get(str(device).lower(), "CPU")
+        self.score_thr, self.nms_thr, self.top_k, self.max_side = score_thr, nms_thr, top_k, max_side
+        self.compiled = {}
+        self._compiled_for(640, 384)                  # fail early (and warm up) if the device cannot run it
+
+    def _compiled_for(self, pw, ph):
+        c = self.compiled.get((pw, ph))
+        if c is None:
+            model = self.core.read_model(self.path)
+            model.reshape([1, 3, ph, pw])
+            c = self.core.compile_model(model, self.device)
+            self.compiled[(pw, ph)] = c
+        return c
+
+    def _outputs(self, c, blob):
+        res = c(blob)
+        try:
+            return [np.asarray(res[c.output(n)]) for n in ("cls_8", "cls_16", "cls_32", "obj_8", "obj_16", "obj_32",
+                                                           "bbox_8", "bbox_16", "bbox_32")]
+        except Exception:                             # unnamed outputs: the YuNet file lists them in this order
+            return [np.asarray(res[o]) for o in c.outputs][:9]
+
+    def decode(self, outs, pw, ph):
+        """-> list of (x, y, w, h, score) in the padded image, before NMS."""
+        boxes, scores = [], []
+        for i, st in enumerate(self.STRIDES):
+            cols = pw // st
+            cls, obj, bbox = outs[i].reshape(-1), outs[i + 3].reshape(-1), outs[i + 6].reshape(-1, 4)
+            sc = np.sqrt(np.clip(cls, 0, 1) * np.clip(obj, 0, 1))
+            idx = np.nonzero(sc >= self.score_thr)[0]
+            if idx.size == 0:
+                continue
+            r, c = idx // cols, idx % cols
+            cx, cy = (c + bbox[idx, 0]) * st, (r + bbox[idx, 1]) * st
+            bw, bh = np.exp(bbox[idx, 2]) * st, np.exp(bbox[idx, 3]) * st
+            boxes.append(np.stack([cx - bw / 2.0, cy - bh / 2.0, bw, bh], axis=1))
+            scores.append(sc[idx])
+        if not boxes:
+            return np.empty((0, 5), np.float32)
+        return np.hstack([np.vstack(boxes), np.concatenate(scores)[:, None]])
+
+    def detect(self, frame):
+        """frame (BGR) -> array of rows [x, y, w, h, score] in frame pixels (like the last columns of OpenCV's result)."""
+        h, w = frame.shape[:2]
+        k = min(1.0, self.max_side / float(max(h, w)))
+        img = cv2.resize(frame, (max(32, int(round(w * k))), max(32, int(round(h * k))))) if k < 1.0 else frame
+        ih, iw = img.shape[:2]
+        pw, ph = ((iw - 1) // 32 + 1) * 32, ((ih - 1) // 32 + 1) * 32
+        if (pw, ph) != (iw, ih):
+            img = cv2.copyMakeBorder(img, 0, ph - ih, 0, pw - iw, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+        blob = np.ascontiguousarray(img.transpose(2, 0, 1)[None].astype(np.float32))
+        dets = self.decode(self._outputs(self._compiled_for(pw, ph), blob), pw, ph)
+        if len(dets) == 0:
+            return np.empty((0, 5), np.float32)
+        keep = np.array(cv2.dnn.NMSBoxes(dets[:, :4].tolist(), dets[:, 4].tolist(), self.score_thr, self.nms_thr, 1.0, self.top_k)).reshape(-1)
+        out = dets[keep].copy()
+        out[:, :4] /= k
+        return out
+
+
+class _TimedReader:
+    """Reads a video and numbers every frame the way Kdenlive does: by its TIME STAMP on the project's frame rate.
+
+    Counting the decoded frames (or seeking by frame number) is wrong as soon as a file has a missing frame - cameras
+    drop frames from time to time. From that point on every box would be written one frame early (two after the second
+    gap...), i.e. it would run ahead of the car in Kdenlive. Frames that fall on an already used number (a source with a
+    higher frame rate than the project) are skipped."""
+    def __init__(self, cap, fps):
+        self.cap, self.fps = cap, fps
+        self.last, self.stamps, self.missing = -1, True, 0
+        self.seen = 0                                        # highest time stamp read so far
+
+    def _stamp(self):
+        return int(round(self.cap.get(cv2.CAP_PROP_POS_MSEC) * self.fps / 1000.0))
+
+    def seek(self, first):
+        """Positions so that the next read() delivers the first frame with a number >= first."""
+        self.first, self.last = first, first - 1
+        target = max(0, first - 10)
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+        if target == 0:
+            return
+        for _ in range(6):
+            if not self.cap.grab():
+                break
+            stamp = self._stamp()
+            if stamp <= 0:                                   # the file has no usable time stamps: count as before
+                self.stamps = False
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, first)
+                return
+            if stamp < first:                                # landed before the start; read() skips the rest
+                return
+            target = max(0, target - (stamp - first) - 10)   # missing frames made the jump land too late: go back further
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+            if target == 0:
+                return
+
+    def read(self):
+        """-> (ok, frame, frame number)"""
+        while True:
+            ok, frame = self.cap.read()
+            if not ok:
+                return False, None, None
+            idx = self._stamp() if self.stamps else self.last + 1
+            if self.stamps and idx <= 0 and self.seen > 0:  # time stamps stopped: continue counting
+                self.stamps, idx = False, self.last + 1
+            self.seen = max(self.seen, idx)
+            if idx <= self.last:
+                continue
+            if self.last >= self.first:
+                self.missing += idx - self.last - 1
+            self.last = idx
+            return True, frame, idx
+
+
+class _VehicleRoiMemory:
+    """Keeps the plate search area of a vehicle alive for a few frames after the vehicle detection is lost (the same idea as
+    the tail buffer of the blur boxes). A vehicle that is passing or leaving the picture is often not detected any more
+    while its plate is still visible; the search area then follows the last movement of the vehicle."""
+    def __init__(self, keep_frames):
+        self.keep = max(0, int(keep_frames))
+        self.items = {}
+
+    def reset(self):
+        self.items.clear()
+
+    def update(self, rois, frame_idx, width, height):
+        """rois: [(vehicle id, (x1,y1,x2,y2), conf)] detected in this frame -> the same list plus the remembered vehicles."""
+        if self.keep <= 0:
+            return rois
+        out, seen = list(rois), set()
+        for vid, (x1, y1, x2, y2), _ in rois:
+            seen.add(vid)
+            cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            old = self.items.get(vid)
+            vx = vy = 0.0
+            if old is not None and frame_idx > old["f"]:
+                dt = float(frame_idx - old["f"])
+                vx, vy = (cx - old["cx"]) / dt, (cy - old["cy"]) / dt
+                vx, vy = 0.5 * old["vx"] + 0.5 * vx, 0.5 * old["vy"] + 0.5 * vy
+            self.items[vid] = {"f": frame_idx, "cx": cx, "cy": cy, "w": x2 - x1, "h": y2 - y1, "vx": vx, "vy": vy}
+        for vid, it in list(self.items.items()):
+            if vid in seen:
+                continue
+            dt = frame_idx - it["f"]
+            if dt > self.keep:
+                del self.items[vid]
+                continue
+            cx, cy = it["cx"] + it["vx"] * dt, it["cy"] + it["vy"] * dt
+            x1, y1 = max(0, int(cx - it["w"] / 2.0)), max(0, int(cy - it["h"] / 2.0))
+            x2, y2 = min(width, int(cx + it["w"] / 2.0)), min(height, int(cy + it["h"] / 2.0))
+            if x2 - x1 >= 32 and y2 - y1 >= 24:
+                out.append((vid, (x1, y1, x2, y2), 0.0))
+        return out
+
+
+class PrivacyDetector:
+    """Finds faces and/or license plates in a frame. detect() -> list of (kind, track_id, (x1,y1,x2,y2), confidence).
+    Plates are searched INSIDE the detected vehicles (region 'vehicles'): the crop of a car is much smaller than the whole
+    frame (fast) and is enlarged to the model's input size (small, distant plates become readable for the model). Each plate
+    then belongs to a vehicle track, so a plate that is missed for a few frames is still joined to the same car."""
+    def __init__(self, faces, plates, face_conf, plate_conf, plate_imgsz, device, region="vehicles", max_vehicles=6,
+                 status=None, face_device="auto", min_plate_h=0, min_plate_area=0, min_face_h=0, min_face_area=0,
+                 carfaces=False, carface_max_pct=35, carplate_max_pct=50):
+        self.face = self.plate = self.face_ov = None
+        self.faces_global, self.carfaces = bool(faces), bool(carfaces)      # whole picture / inside the detected vehicles
+        self.carface_max_rel = max(0.05, float(carface_max_pct) / 100.0)
+        self.carplate_max_rel = max(0.05, float(carplate_max_pct) / 100.0)
+        self._check_left, self._mismatch = 30, 0
+        self.face_conf, self.plate_conf, self.imgsz = face_conf, plate_conf, int(plate_imgsz)
+        self.region, self.max_vehicles = region, max_vehicles
+        self.min_plate = (max(0, int(min_plate_h)), max(0, int(min_plate_area)))      # (height, area) of the detection itself
+        self.min_face = (max(0, int(min_face_h)), max(0, int(min_face_area)))
+        self.plate_device = "cpu"
+        if faces or carfaces:
+            if not hasattr(cv2, "FaceDetectorYN"):
+                raise Exception("Face detection needs OpenCV 4.8 or newer (cv2.FaceDetectorYN).\nUpdate it with:\n  python3 kdenlive_blur_gui.py --install-deps")
+            face_path = ensure_privacy_model(FACE_MODEL_NAME, status)
+            self.face = cv2.FaceDetectorYN.create(face_path, "", (320, 320), face_conf, 0.3, 5000)
+            if face_device == "auto" and str(device).startswith("intel:"):
+                try:
+                    self.face_ov = _YuNetOpenVINO(face_path, device, face_conf)
+                except Exception as e:
+                    print("[faces] OpenVINO could not be used for the face detector, using the CPU instead: %s" % e)
+        if plates:
+            self.plate, self.plate_device = _load_plate_model(ensure_privacy_model(PLATE_MODEL_NAME, status), device, self.imgsz, status)
+        self.reset()
+
+    def reset(self):
+        self.trackers = {"face": _BoxTracker(max_age=5, fresh_gate=1.5, gap_gate=0.5),
+                         "plate": _BoxTracker(max_age=8, fresh_gate=2.0, gap_gate=1.0, single_gate=0.6, single_per=0.5)}
+        self.vtrackers = {}                    # vehicle id -> [tracker of the plates of this vehicle, last frame seen]
+        self.vftrackers = {}                   # the same for the faces inside a vehicle
+
+    def _selfcheck(self, frame, ov_faces):
+        """During the first frames the OpenVINO result is compared with OpenCV's own YuNet. If clear faces of OpenCV are
+        regularly missing, the OpenVINO decoding is not trustworthy on this machine and the CPU detector takes over."""
+        self._check_left -= 1
+        h, w = frame.shape[:2]
+        self.face.setInputSize((w, h))
+        _, ref = self.face.detect(frame)
+        for f in (ref if ref is not None else []):
+            if float(f[-1]) < 0.8:
+                continue
+            a = (f[0], f[1], f[0] + f[2], f[1] + f[3])
+            if not any(_BoxTracker._iou(a, (o[0], o[1], o[0] + o[2], o[1] + o[3])) >= 0.3 for o in ov_faces):
+                self._mismatch += 1
+        if self._mismatch >= 3:
+            print("[faces] the OpenVINO face result differs from OpenCV's - using the CPU detector (more reliable)")
+            self.face_ov = None
+
+    def _predict(self, img):
+        res = self.plate.predict(source=img, conf=self.plate_conf, imgsz=self.imgsz, device=self.plate_device, verbose=False)[0]
+        out = []
+        if res.boxes is not None:
+            for b in res.boxes:
+                x1, y1, x2, y2 = (int(v) for v in b.xyxy[0].tolist())
+                if (y2 - y1) < self.min_plate[0] or (x2 - x1) * (y2 - y1) < self.min_plate[1]:      # too small to be readable, mostly false alarms
+                    continue
+                out.append(((x1, y1, x2, y2), float(b.conf[0])))
+        return out
+
+    def _plate_fits_vehicle(self, pb, vb, frame_w, frame_h):
+        """A license plate is small compared to its vehicle and wider than high. The detector sometimes reports the whole car
+        as a plate. A vehicle cut off by the picture border shows less of itself, so the width limit is relaxed there."""
+        pw, ph, vw, vh = pb[2] - pb[0], pb[3] - pb[1], vb[2] - vb[0], vb[3] - vb[1]
+        if vw <= 0 or vh <= 0 or ph <= 0:
+            return False
+        cut = vb[0] <= 2 or vb[1] <= 2 or vb[2] >= frame_w - 2 or vb[3] >= frame_h - 2
+        limit = max(self.carplate_max_rel, 0.75) if cut else self.carplate_max_rel
+        return pw <= limit * vw and ph <= 0.7 * limit * vh and pw >= 0.9 * ph
+
+    def _plates_in_vehicles(self, frame, vehicles):
+        H, W = frame.shape[:2]
+        found = []
+        for vid, (x1, y1, x2, y2), _ in sorted(vehicles, key=lambda v: -(v[1][2] - v[1][0]) * (v[1][3] - v[1][1]))[:self.max_vehicles]:
+            px, py = int((x2 - x1) * 0.08), int((y2 - y1) * 0.08)
+            cx1, cy1, cx2, cy2 = max(0, x1 - px), max(0, y1 - py), min(W, x2 + px), min(H, y2 + py)
+            if cx2 - cx1 < 40 or cy2 - cy1 < 30:
+                continue
+            for (a1, b1, a2, b2), conf in self._predict(frame[cy1:cy2, cx1:cx2].copy()):
+                box = (a1 + cx1, b1 + cy1, a2 + cx1, b2 + cy1)
+                if self._plate_fits_vehicle(box, (x1, y1, x2, y2), W, H):
+                    found.append((vid, box, conf))
+        found.sort(key=lambda f: -f[2])                  # overlapping search areas of two cars: keep each plate once
+        keep = []
+        for f in found:
+            if all(_BoxTracker._iou(f[1], k[1]) < 0.4 for k in keep):
+                keep.append(f)
+        return keep
+
+    def _vehicle_tracks(self, found, frame_idx, store, kind, max_items):
+        """Binds detections to the vehicle they were found in. found: [(vehicle id, box, conf)] or None on a frame without
+        search (the tracks only age). Returns [(kind, track id, box, conf)]; the track id is vehicle id * 100 + number."""
+        out, by_v = [], {}
+        for vid, box, conf in (found or []):
+            by_v.setdefault(vid, []).append((box, conf))
+        for vid, tv in list(store.items()):
+            if vid not in by_v:
+                tv[0].update([])
+                if frame_idx - tv[1] > 90:
+                    del store[vid]
+        for vid, items in by_v.items():
+            items = sorted(items, key=lambda it: -it[1])[:max_items]
+            tv = store.get(vid)
+            if tv is None:
+                tv = store[vid] = [_BoxTracker(max_age=15, fresh_gate=2.0, gap_gate=1.5, single_gate=1.0, single_per=0.5), frame_idx]
+            tv[1] = frame_idx
+            for (box, conf), lid in zip(items, tv[0].update([it[0] for it in items])):
+                out.append((kind, vid * 100 + lid % 100, box, conf))
+        return out
+
+    def _faces_raw(self, img):
+        """YuNet on any image (OpenVINO when available, else OpenCV) -> rows [x, y, w, h, ..., score]."""
+        h, w = img.shape[:2]
+        if self.face_ov is not None:
+            try:
+                faces = self.face_ov.detect(img)
+                if self._check_left > 0:
+                    self._selfcheck(img, faces)
+                return faces
+            except Exception as e:
+                print("[faces] OpenVINO failed, switching to the CPU: %s" % e)
+                self.face_ov = None
+        self.face.setInputSize((w, h))
+        _, faces = self.face.detect(img)
+        return faces if faces is not None else []
+
+    @staticmethod
+    def _face_shape_ok(bw, bh):
+        """A face box is roughly as wide as it is high (about 0.7 to 1.0). Thin slivers (posts, signs, edges) are no faces."""
+        return bh > 0 and 0.4 <= bw / float(bh) <= 1.6
+
+    def _face_fits_vehicle(self, fb, vb):
+        """Plausibility of a face box inside a vehicle box. The front of a car (two headlights, a grille) is regularly taken for
+        a face by the detector: such a 'face' is as big as the whole vehicle. A real occupant is small compared to the vehicle
+        and sits in its upper part (windshield, cab, a rider's head)."""
+        fw, fh, vw, vh = fb[2] - fb[0], fb[3] - fb[1], vb[2] - vb[0], vb[3] - vb[1]
+        if vw <= 0 or vh <= 0:
+            return True
+        cy = (fb[1] + fb[3]) / 2.0
+        return fw <= self.carface_max_rel * vw and fh <= 1.3 * self.carface_max_rel * vh and cy <= vb[1] + 0.70 * vh
+
+    def _faces_in_vehicles(self, frame, vehicles):
+        """Faces inside the detected vehicles (occupants). Every vehicle is cut out, enlarged up to 3x and put on a fixed 640 x 640
+        canvas - so small faces behind glass are found, and the OpenVINO model only needs one input shape."""
+        H, W = frame.shape[:2]
+        canvas_size = 640
+        found = []
+        for vid, (x1, y1, x2, y2), _ in sorted(vehicles, key=lambda v: -(v[1][2] - v[1][0]) * (v[1][3] - v[1][1]))[:self.max_vehicles]:
+            px, py = int((x2 - x1) * 0.05), int((y2 - y1) * 0.05)
+            cx1, cy1, cx2, cy2 = max(0, x1 - px), max(0, y1 - py), min(W, x2 + px), min(H, y2 + py)
+            cw, ch = cx2 - cx1, cy2 - cy1
+            if cw < 40 or ch < 30:
+                continue
+            k = min(canvas_size / float(cw), canvas_size / float(ch), 3.0)
+            rw, rh = max(1, int(cw * k)), max(1, int(ch * k))
+            canvas = np.zeros((canvas_size, canvas_size, 3), np.uint8)
+            canvas[:rh, :rw] = cv2.resize(frame[cy1:cy2, cx1:cx2], (rw, rh))
+            for f in self._faces_raw(canvas):
+                conf = float(f[-1])
+                if conf < self.face_conf:
+                    continue
+                x, y, bw, bh = (float(v) / k for v in f[:4])
+                if bh < self.min_face[0] or bw * bh < self.min_face[1] or not self._face_shape_ok(bw, bh):
+                    continue
+                gx1, gy1 = max(cx1, int(cx1 + x)), max(cy1, int(cy1 + y))
+                gx2, gy2 = min(cx2, int(cx1 + x + bw)), min(cy2, int(cy1 + y + bh))
+                if gx2 > gx1 and gy2 > gy1 and self._face_fits_vehicle((gx1, gy1, gx2, gy2), (x1, y1, x2, y2)):
+                    found.append((vid, (gx1, gy1, gx2, gy2), conf))
+        found.sort(key=lambda f: -f[2])                  # overlapping search areas of two vehicles: keep each face once
+        keep = []
+        for f in found:
+            if all(_BoxTracker._iou(f[1], k2[1]) < 0.4 for k2 in keep):
+                keep.append(f)
+        return keep
+
+    def detect(self, frame, vehicles=None, frame_idx=0):
+        h, w = frame.shape[:2]
+        found = []
+        if self.face is not None and self.faces_global:
+            for f in self._faces_raw(frame):
+                x, y, bw, bh = (float(v) for v in f[:4])
+                conf = float(f[-1])
+                if bh < self.min_face[0] or bw * bh < self.min_face[1] or not self._face_shape_ok(bw, bh):
+                    continue
+                if conf >= self.face_conf:
+                    box = (max(0, int(x)), max(0, int(y)), min(w, int(x + bw)), min(h, int(y + bh)))
+                    inside = [v[1] for v in (vehicles or []) if v[1][0] <= (box[0] + box[2]) / 2.0 <= v[1][2] and v[1][1] <= (box[1] + box[3]) / 2.0 <= v[1][3]]
+                    if inside and not any(self._face_fits_vehicle(box, vb) for vb in inside):
+                        continue                          # a vehicle front (or similar) taken for a face
+                    found.append(("face", box, conf))
+        if self.plate is not None and self.region != "vehicles":
+            for (x1, y1, x2, y2), conf in self._predict(frame):
+                found.append(("plate", (max(0, x1), max(0, y1), min(w, x2), min(h, y2)), conf))
+        out = []
+        for kind in ("face", "plate"):
+            if kind == "plate" and (self.plate is None or self.region == "vehicles"):
+                continue
+            items = [f for f in found if f[0] == kind]
+            for tid, (_, box, conf) in zip(self.trackers[kind].update([i[1] for i in items]), items):
+                out.append((kind, tid, box, conf))
+        if self.plate is not None and self.region == "vehicles":
+            out += self._vehicle_tracks(self._plates_in_vehicles(frame, vehicles or []), frame_idx, self.vtrackers, "carplate", 2)
+        if self.carfaces and self.face is not None:
+            cf = self._vehicle_tracks(self._faces_in_vehicles(frame, vehicles or []), frame_idx, self.vftrackers, "carface", 6)
+            if cf:                                        # a face found inside a vehicle is not reported a second time
+                out = [o for o in out if o[0] != "face" or all(_BoxTracker._iou(o[2], c[2]) < 0.3 for c in cf)]
+            out += cf
+        return out
+
+
+def _default_device():
+    """Device preselected in the GUI: the Apple GPU on Apple silicon Macs, the CPU on Intel Macs, the Intel GPU elsewhere."""
+    if sys.platform == "darwin":
+        return "mps" if platform.machine() == "arm64" else "cpu"
+    return "intel:gpu"
 
 
 def compute_window_size(screen_w, screen_h, saved=None):
@@ -1692,7 +2399,7 @@ class ScrollableFrame(ttk.Frame):
 class BlurApp:
     def __init__(self, root):
         self.root = root
-        self.root.title(APP_NAME)
+        self.root.title("%s  %s" % (APP_NAME, __version__))
         self.saved_window_size = None        # from the settings file; the window then opens in the size you left it
 
         # --- Configuration Variables ---
@@ -1704,19 +2411,39 @@ class BlurApp:
         self.end_time_var = tk.StringVar(value="")
         
         # Advanced Parameters (with defaults)
-        self.mode_var = tk.StringVar(value="both")
+        self.persons_var = tk.StringVar(value="yes")        # persons: yes = blur whole persons | no | faces only = blur just the faces
+        self.vehicles_var = tk.StringVar(value="yes")       # vehicles: yes = blur whole vehicles | no | license plates only = blur just the plates
         self.export_mode_var = tk.StringVar(value="kdenlive") # "kdenlive" = edit an existing project, "mkv" = check video from a video file
         self.model_var = tk.StringVar(value="yolo26s.pt")
-        self.device_var = tk.StringVar(value="intel:gpu") # "intel:gpu", "cuda:0", "cpu"
+        self.device_var = tk.StringVar(value=_default_device())   # "intel:gpu", "cuda:0", "mps" (Apple GPU), "cpu"
         self.conf_var = tk.DoubleVar(value=0.45)
         self.imgsz_var = tk.IntVar(value=640)
         self.blur_strength_var = tk.IntVar(value=20)
         self.blur_type_var = tk.StringVar(value="Pixalate") # Pixalate=2, Gaussian=1, Median=0, Opaque=3
         self.kdenlive_id_var = tk.StringVar(value="opencv.tracker") # Standard default filter ID
         self.tail_buffer_var = tk.IntVar(value=3)
+        self.head_buffer_var = tk.IntVar(value=2)       # frames added before the first detection of a track
         self.join_gap_var = tk.IntVar(value=20)       # join fragments of one object if the gap is at most this many frames (0 = off)
+        self.kf_interp_var = tk.StringVar(value="linear")   # keyframe interpolation: linear | smooth
         self.thin_pct_var = tk.DoubleVar(value=4.0)   # keyframe thinning tolerance in % of the object size (0 = every frame)
         # false-alarm filters (shadows etc.); 0 = off, so the default behaviour is unchanged
+        # optional privacy detectors (faces, license plates); work next to - or instead of - persons/vehicles
+        self.face_conf_var = tk.DoubleVar(value=0.65)
+        self.plate_conf_var = tk.DoubleVar(value=0.20)
+        self.face_pad_var = tk.IntVar(value=25)           # box enlargement in %
+        self.plate_pad_var = tk.IntVar(value=15)
+        self.plate_imgsz_var = tk.IntVar(value=1280)      # input size when the whole frame is searched
+        self.plate_region_var = tk.StringVar(value="in vehicles")
+        self.plate_roi_imgsz_var = tk.IntVar(value=640)   # input size for a vehicle crop
+        # size filters of the detected face / plate itself (without the extra margin): smaller = not readable, mostly false alarms
+        self.auto_size_pct_var = tk.DoubleVar(value=30.0)  # auto mode: blur the whole vehicle from this height (% of the video height)
+        self.carplate_max_pct_var = tk.DoubleVar(value=50.0)  # plates: maximum width in % of the vehicle width
+        self.carface_max_pct_var = tk.DoubleVar(value=35.0)   # faces on vehicles: maximum width in % of the vehicle width
+        self.plate_min_h_var = tk.IntVar(value=25)
+        self.plate_min_area_var = tk.IntVar(value=200)
+        self.face_min_h_var = tk.IntVar(value=20)
+        self.face_min_area_var = tk.IntVar(value=150)
+        self.face_device_var = tk.StringVar(value="auto")  # auto = like Device (Intel -> OpenVINO), cpu = always OpenCV on the CPU
         self.person_conf_var = tk.DoubleVar(value=0.0)    # extra minimum confidence for persons
         self.confirm_conf_var = tk.DoubleVar(value=0.0)   # a track is kept only if its best detection reaches this
         self.min_track_len_var = tk.IntVar(value=0)       # ... and was seen on at least this many frames
@@ -1821,7 +2548,7 @@ class BlurApp:
         tk.Entry(file_frame, textvariable=self.output_path, width=20).grid(row=1, column=1, sticky="ew", padx=5, pady=2)
         tk.Button(file_frame, text="Save As...", command=self.browse_output).grid(row=1, column=2, pady=2)
 
-        media_label = tk.Label(file_frame, text="Media Folder (optional):")
+        media_label = tk.Label(file_frame, text="Media Folder (only if needed):")
         media_label.grid(row=2, column=0, sticky="w", pady=2)
         media_entry = tk.Entry(file_frame, textvariable=self.media_dir_var, width=20)
         media_entry.grid(row=2, column=1, sticky="ew", padx=5, pady=2)
@@ -1847,14 +2574,20 @@ class BlurApp:
         self.export_combo = ttk.Combobox(self.opt_frame, textvariable=self.export_mode_var, values=["kdenlive", "mkv"], state="readonly", width=9)
         self.export_combo.grid(row=1, column=1, sticky="w", padx=5, pady=2)
         self.export_combo.bind("<<ComboboxSelected>>", self.on_export_mode_changed)
-        tk.Label(self.opt_frame, text="Detect:").grid(row=1, column=2, sticky="w", pady=2, padx=(15, 0))
-        ttk.Combobox(self.opt_frame, textvariable=self.mode_var, values=["both", "vehicles", "persons"], state="readonly", width=9).grid(row=1, column=3, sticky="w", padx=5, pady=2)
         tk.Label(self.opt_frame, text="Preview every (s, 0 = off):").grid(row=1, column=4, sticky="w", pady=2, padx=(10, 0))
         tk.Entry(self.opt_frame, textvariable=self.preview_sec_var, width=6).grid(row=1, column=5, sticky="w", padx=5, pady=2)
 
+        tk.Label(self.opt_frame, text="Persons:").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Combobox(self.opt_frame, textvariable=self.persons_var, values=["yes", "no", "faces only"], state="readonly", width=12).grid(row=2, column=1, sticky="w", padx=5, pady=2)
+        tk.Label(self.opt_frame, text="Vehicles:").grid(row=2, column=2, sticky="w", pady=2, padx=(15, 0))
+        ttk.Combobox(self.opt_frame, textvariable=self.vehicles_var, values=["yes", "no", "license plates only", "auto"], state="readonly", width=18).grid(row=2, column=3, sticky="w", padx=5, pady=2)
+        tk.Label(self.opt_frame, text="yes = blur the whole person / vehicle; faces only / license plates only = blur just those parts; "
+                                      "auto (vehicles) = plates + faces inside the vehicle + the whole vehicle once it is large "
+                                      "(models are downloaded on first use)", fg="gray", font=("Arial", 8), wraplength=700, justify="left"
+                 ).grid(row=3, column=0, columnspan=6, sticky="w")
         tk.Label(self.opt_frame, text="Mode kdenlive: edit a project - mode mkv: render a check video from a video file. "
                                       "Preview interval: decimals allowed, e.g. 0.5.", fg="gray", font=("Arial", 8)
-                 ).grid(row=2, column=0, columnspan=6, sticky="w")
+                 ).grid(row=4, column=0, columnspan=6, sticky="w")
 
         self.run_btn = tk.Button(tab_main, text="Start Processing & Generation", bg="#4CAF50", fg="white", font=("Arial", 11, "bold"), command=self.on_run_button)
         self.run_btn.pack(fill="x", padx=8, pady=5)
@@ -1891,7 +2624,7 @@ class BlurApp:
         tk.Label(inf_frame, text="n = fastest, s, m, x = most accurate but slower; a model is downloaded on first use", fg="gray").grid(row=0, column=2, sticky="w")
 
         tk.Label(inf_frame, text="Execution Device (Hardware):").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Combobox(inf_frame, textvariable=self.device_var, values=["intel:gpu", "intel:cpu", "intel:npu", "cuda:0", "cpu"], state="readonly", width=18).grid(row=1, column=1, sticky="w", padx=10, pady=4)
+        ttk.Combobox(inf_frame, textvariable=self.device_var, values=["intel:gpu", "intel:cpu", "intel:npu", "cuda:0", "mps", "cpu"], state="readonly", width=18).grid(row=1, column=1, sticky="w", padx=10, pady=4)
 
         tk.Label(inf_frame, text="Confidence Threshold (0.1 - 0.9):").grid(row=2, column=0, sticky="w", pady=4)
         tk.Spinbox(inf_frame, from_=0.1, to=0.9, increment=0.05, textvariable=self.conf_var, width=15).grid(row=2, column=1, sticky="w", padx=10, pady=4)
@@ -1923,6 +2656,15 @@ class BlurApp:
         tk.Spinbox(inf_frame, from_=0, to=15, increment=1, textvariable=self.thin_pct_var, width=15).grid(row=10, column=1, sticky="w", padx=10, pady=4)
         tk.Label(inf_frame, text="fewer keyframes = easier to edit in Kdenlive; 0 = one keyframe per frame", fg="gray").grid(row=10, column=2, sticky="w")
 
+        tk.Label(inf_frame, text="Lead Buffer Extension (Frames):").grid(row=12, column=0, sticky="w", pady=4)
+        tk.Spinbox(inf_frame, from_=0, to=10, increment=1, textvariable=self.head_buffer_var, width=15).grid(row=12, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(inf_frame, text="frames added BEFORE the first detection: an object is often found a frame or two late, e.g. at the start of a clip",
+                 fg="gray", wraplength=520, justify="left").grid(row=12, column=2, sticky="w")
+
+        tk.Label(inf_frame, text="Keyframe Interpolation:").grid(row=11, column=0, sticky="w", pady=4)
+        ttk.Combobox(inf_frame, textvariable=self.kf_interp_var, values=["linear", "smooth"], state="readonly", width=12).grid(row=11, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(inf_frame, text="linear = the box follows the object exactly between keyframes; smooth = curve (versions up to 1.4.0), can swing next to the start / end of a track", fg="gray", wraplength=520, justify="left").grid(row=11, column=2, sticky="w")
+
         size_frame = tk.LabelFrame(cfg_inner, text=" Size Filtering Thresholds ", font=("Arial", 10, "bold"), padx=10, pady=10)
         size_frame.pack(fill="x", pady=10)
 
@@ -1937,6 +2679,51 @@ class BlurApp:
 
         tk.Label(size_frame, text="Cars / Trucks / Buses Min Area (px²):").grid(row=3, column=0, sticky="w", pady=4)
         tk.Spinbox(size_frame, from_=1000, to=15000, increment=500, textvariable=self.veh_min_area_var, width=15).grid(row=3, column=1, sticky="w", padx=10, pady=4)
+
+        size_rows = (("License Plates Min Height (px):", self.plate_min_h_var, 0, 200, 1),
+                     ("License Plates Min Area (px²):", self.plate_min_area_var, 0, 20000, 50),
+                     ("Faces Min Height (px):", self.face_min_h_var, 0, 300, 1),
+                     ("Faces Min Area (px²):", self.face_min_area_var, 0, 20000, 50))
+        for r, (label, var, lo, hi, inc) in enumerate(size_rows, start=4):
+            tk.Label(size_frame, text=label).grid(row=r, column=0, sticky="w", pady=4)
+            tk.Spinbox(size_frame, from_=lo, to=hi, increment=inc, textvariable=var, width=15).grid(row=r, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(size_frame, text="Plates / faces: measured on the detection itself (without the extra margin); smaller ones are ignored, 0 = off",
+                 fg="gray").grid(row=8, column=0, columnspan=3, sticky="w")
+        tk.Label(size_frame, text="Auto mode: blur the whole vehicle from a height of (% of video height):").grid(row=9, column=0, sticky="w", pady=4)
+        tk.Spinbox(size_frame, from_=5, to=110, increment=5, textvariable=self.auto_size_pct_var, width=15).grid(row=9, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(size_frame, text="about 30 % = occupants are recognisable; 110 = never (only plates and faces inside the vehicle)", fg="gray").grid(row=9, column=2, sticky="w")
+
+        pv_frame = tk.LabelFrame(cfg_inner, text=" Face & License Plate Detection ", font=("Arial", 10, "bold"), padx=10, pady=10)
+        pv_frame.pack(fill="x", pady=10)
+        pv_rows = (("Face confidence:", self.face_conf_var, 0.3, 0.95, 0.05, "YuNet; lower finds more small faces but also more false ones"),
+                   ("License plate confidence:", self.plate_conf_var, 0.05, 0.9, 0.05, "lower = fewer missed plates, more false alarms"),
+                   ("Face box enlargement (%):", self.face_pad_var, 0, 100, 5, "extra margin around the face"),
+                   ("License plate box enlargement (%):", self.plate_pad_var, 0, 100, 5, "extra margin around the plate"))
+        for r, (label, var, lo, hi, inc, hint) in enumerate(pv_rows):
+            tk.Label(pv_frame, text=label).grid(row=r, column=0, sticky="w", pady=4)
+            tk.Spinbox(pv_frame, from_=lo, to=hi, increment=inc, textvariable=var, width=15).grid(row=r, column=1, sticky="w", padx=10, pady=4)
+            tk.Label(pv_frame, text=hint, fg="gray").grid(row=r, column=2, sticky="w")
+        tk.Label(pv_frame, text="Face detector runs on:").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Combobox(pv_frame, textvariable=self.face_device_var, values=["auto", "cpu"], state="readonly", width=12).grid(row=5, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(pv_frame, text="auto = Intel GPU via OpenVINO when Device is intel:*, otherwise CPU", fg="gray").grid(row=5, column=2, sticky="w")
+        tk.Label(pv_frame, text="Plate on a vehicle: max. width (% of vehicle):").grid(row=9, column=0, sticky="w", pady=4)
+        tk.Spinbox(pv_frame, from_=10, to=100, increment=5, textvariable=self.carplate_max_pct_var, width=15).grid(row=9, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(pv_frame, text="a 'plate' wider than this is the car itself (search plates: in vehicles)", fg="gray").grid(row=9, column=2, sticky="w")
+        tk.Label(pv_frame, text="Face on a vehicle: max. width (% of vehicle):").grid(row=8, column=0, sticky="w", pady=4)
+        tk.Spinbox(pv_frame, from_=10, to=100, increment=5, textvariable=self.carface_max_pct_var, width=15).grid(row=8, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(pv_frame, text="a 'face' wider than this is a car front or similar, not a person (it must also sit in the upper part of the vehicle)", fg="gray").grid(row=8, column=2, sticky="w")
+        tk.Label(pv_frame, text="Search license plates:").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Combobox(pv_frame, textvariable=self.plate_region_var, values=["in vehicles", "whole frame"], state="readonly", width=12).grid(row=6, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(pv_frame, text="in vehicles = much faster and finds small plates better (needs the vehicle detector, runs automatically)", fg="gray").grid(row=6, column=2, sticky="w")
+        tk.Label(pv_frame, text="Plate detection resolution (vehicle crop):").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Combobox(pv_frame, textvariable=self.plate_roi_imgsz_var, values=[320, 480, 640, 960], state="readonly", width=12).grid(row=7, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(pv_frame, text="the size each vehicle crop is scaled to for the plate model (its input size); higher finds smaller plates, but is slower", fg="gray").grid(row=7, column=2, sticky="w")
+        tk.Label(pv_frame, text="License plate input size, whole frame (imgsz):").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Combobox(pv_frame, textvariable=self.plate_imgsz_var, values=[960, 1280, 1920], state="readonly", width=12).grid(row=4, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(pv_frame, text="higher finds smaller / more distant plates but is slower", fg="gray").grid(row=4, column=2, sticky="w")
+        tk.Label(pv_frame, justify="left", fg="gray", wraplength=620,
+                 text="Rectangles only - no text recognition, no plate numbers are read or stored. Small, distant, blurred or oblique faces and "
+                      "plates can be missed: check the result before publishing.").grid(row=10, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         fp_frame = tk.LabelFrame(cfg_inner, text=" False-Alarm Filters (shadows, reflections) ", font=("Arial", 10, "bold"), padx=10, pady=10)
         fp_frame.pack(fill="x", pady=10)
@@ -2291,7 +3078,8 @@ class BlurApp:
 
     def get_settings_dict(self):
         return {
-            "mode": self.mode_var.get(),
+            "persons_mode": self.persons_var.get(),
+            "vehicles_mode": self.vehicles_var.get(),
             "export_mode": self.export_mode_var.get(),
             "model_name": self.model_var.get(),
             "device": self.device_var.get(),
@@ -2301,8 +3089,25 @@ class BlurApp:
             "blur_type": self.blur_type_var.get(),
             "kdenlive_id": self.kdenlive_id_var.get(),
             "tail_buffer": self.tail_buffer_var.get(),
+            "head_buffer": self.head_buffer_var.get(),
             "join_gap": self.join_gap_var.get(),
             "thin_pct": self.thin_pct_var.get(),
+            "kf_interp": self.kf_interp_var.get(),
+            "face_conf": self.face_conf_var.get(),
+            "plate_conf": self.plate_conf_var.get(),
+            "face_pad": self.face_pad_var.get(),
+            "plate_pad": self.plate_pad_var.get(),
+            "plate_imgsz": self.plate_imgsz_var.get(),
+            "plate_region": self.plate_region_var.get(),
+            "plate_roi_imgsz": self.plate_roi_imgsz_var.get(),
+            "plate_min_h": self.plate_min_h_var.get(),
+            "plate_min_area": self.plate_min_area_var.get(),
+            "face_min_h": self.face_min_h_var.get(),
+            "face_min_area": self.face_min_area_var.get(),
+            "auto_size_pct": self.auto_size_pct_var.get(),
+            "carface_max_pct": self.carface_max_pct_var.get(),
+            "carplate_max_pct": self.carplate_max_pct_var.get(),
+            "face_device": self.face_device_var.get(),
             "person_conf": self.person_conf_var.get(),
             "confirm_conf": self.confirm_conf_var.get(),
             "min_track_len": self.min_track_len_var.get(),
@@ -2329,7 +3134,17 @@ class BlurApp:
         }
 
     def apply_settings_dict(self, d):
-        if "mode" in d: self.mode_var.set(d["mode"])
+        if "persons_mode" in d or "vehicles_mode" in d:
+            self.persons_var.set(d.get("persons_mode", "yes"))
+            self.vehicles_var.set(d.get("vehicles_mode", "yes"))
+        elif "mode" in d:                                  # settings of versions before 1.3.0 (Detect box + 'also blur' flags)
+            old = d["mode"]
+            if old == "none":
+                self.persons_var.set("faces only" if d.get("priv_faces") else "no")
+                self.vehicles_var.set("license plates only" if d.get("priv_plates") else "no")
+            else:
+                self.persons_var.set("no" if old == "vehicles" else "yes")
+                self.vehicles_var.set("no" if old == "persons" else "yes")
         if "export_mode" in d: self.export_mode_var.set("mkv" if d["export_mode"] == "mkv" else "kdenlive")   # old "kdenlive-timeline" -> "kdenlive"
         if "model_name" in d: self.model_var.set(d["model_name"])
         if "device" in d: self.device_var.set(d["device"])
@@ -2339,8 +3154,17 @@ class BlurApp:
         if "blur_type" in d: self.blur_type_var.set(d["blur_type"])
         if "kdenlive_id" in d: self.kdenlive_id_var.set(d["kdenlive_id"])
         if "tail_buffer" in d: self.tail_buffer_var.set(d["tail_buffer"])
+        if "head_buffer" in d: self.head_buffer_var.set(d["head_buffer"])
         if "join_gap" in d: self.join_gap_var.set(d["join_gap"])
         if "thin_pct" in d: self.thin_pct_var.set(d["thin_pct"])
+        if "kf_interp" in d: self.kf_interp_var.set(d["kf_interp"])
+        for _k, _v in (("face_conf", self.face_conf_var),
+                       ("plate_conf", self.plate_conf_var), ("face_pad", self.face_pad_var), ("plate_pad", self.plate_pad_var),
+                       ("plate_imgsz", self.plate_imgsz_var), ("plate_region", self.plate_region_var),
+                       ("plate_roi_imgsz", self.plate_roi_imgsz_var), ("plate_min_h", self.plate_min_h_var), ("plate_min_area", self.plate_min_area_var),
+                       ("face_min_h", self.face_min_h_var), ("face_min_area", self.face_min_area_var), ("auto_size_pct", self.auto_size_pct_var), ("carface_max_pct", self.carface_max_pct_var), ("carplate_max_pct", self.carplate_max_pct_var),
+                       ("face_device", self.face_device_var)):
+            if _k in d: _v.set(d[_k])
         if "person_conf" in d: self.person_conf_var.set(d["person_conf"])
         if "confirm_conf" in d: self.confirm_conf_var.set(d["confirm_conf"])
         if "min_track_len" in d: self.min_track_len_var.set(d["min_track_len"])
@@ -2427,6 +3251,12 @@ class BlurApp:
                     "  " + _INSTALL_LOG
                 )
 
+        if device_choice.startswith("mps"):
+            import torch # type: ignore
+            if not torch.backends.mps.is_available():
+                raise Exception("The Apple GPU (mps) was selected but is not available on this Mac.\n\n"
+                                "Choose 'cpu' as Device in the settings.")
+
         # weights and the OpenVINO export always go to one fixed, writable folder - never into the
         # current working directory (which can be the install folder or the home directory)
         os.makedirs(MODELS_DIR, exist_ok=True)
@@ -2478,7 +3308,8 @@ class BlurApp:
         preview = frame.copy()
         for box, label in detections:
             x1, y1, x2, y2 = box
-            color = (0, 0, 255) if "person" in label else (0, 255, 255)
+            low = label.lower()
+            color = (0, 0, 255) if "person" in low else (255, 120, 0) if "face" in low else (0, 220, 70) if "plate" in low else (0, 255, 255)
             cv2.rectangle(preview, (x1, y1), (x2, y2), color, 2)
             cv2.putText(preview, label, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
@@ -2605,7 +3436,8 @@ class BlurApp:
                       "confirm_conf": self._setting("confirm_conf_var", 0.0), "min_track_len": self._setting("min_track_len_var", 0, True)}
         return self._fcfg
 
-    def collect_detections(self, results, frame_idx, width, height, key_prefix, track_history, unique_tracks, track_conf=None):
+    def collect_detections(self, results, frame_idx, width, height, key_prefix, track_history, unique_tracks, track_conf=None,
+                           roi_out=None, blur_classes=None, blur_conf=None, big_vehicle_h=None):
         """Turns one YOLO result into padded track boxes (size and false-alarm filters applied). Shared by all modes.
         track_conf (optional) collects [best confidence, detections] per track for the later confirmation step."""
         frame_detections = []
@@ -2621,6 +3453,29 @@ class BlurApp:
                 x1, y1, x2, y2 = map(int, box)
                 w_box = x2 - x1
                 h_box = y2 - y1
+
+                if roi_out is not None and cls_id in (2, 3, 5, 7) and w_box >= 32 and h_box >= 24:
+                    roi_out.append((int(tid), (x1, y1, x2, y2), float(conf)))      # search area for the plate detector
+                if big_vehicle_h is not None and cls_id in (2, 3, 5, 7) and (blur_conf is None or conf >= blur_conf):
+                    # auto mode: a large vehicle is blurred as a whole (the people inside could be recognised). Once a vehicle
+                    # is that large it stays blurred until it is clearly smaller again (80 %), so it does not flicker.
+                    state = self.__dict__.setdefault("_big_state", {})
+                    skey = (key_prefix, int(tid))
+                    if h_box >= big_vehicle_h * (0.8 if state.get(skey) else 1.0):
+                        state[skey] = True
+                        key = f"{key_prefix}bigvehicle_{tid}"
+                        unique_tracks.add(f"{key_prefix}{tid}")
+                        px, py = int(w_box * 0.30), int(h_box * 0.30)
+                        bx1, by1, bx2, by2 = max(0, x1 - px), max(0, y1 - py), min(width, x2 + px), min(height, y2 + py)
+                        track_history.setdefault(key, []).append((frame_idx, bx1, by1, bx2 - bx1, by2 - by1))
+                        if track_conf is not None:
+                            rec = track_conf.setdefault(key, [0.0, 0])
+                            rec[0] = max(rec[0], float(conf))
+                            rec[1] += 1
+                        frame_detections.append(((bx1, by1, bx2, by2), f"Large vehicle #{tid}  {float(conf):.2f}"))
+                        continue
+                if blur_classes is not None and (cls_id not in blur_classes or (blur_conf is not None and conf < blur_conf)):
+                    continue                                                       # only needed as a search area, not blurred
 
                 min_h = self.person_min_h_var.get() if cls_id in [0, 1, 3] else self.veh_min_h_var.get()
                 min_area = self.person_min_area_var.get() if cls_id in [0, 1, 3] else self.veh_min_area_var.get()
@@ -2654,8 +3509,82 @@ class BlurApp:
                 frame_detections.append(((x1, y1, x2, y2), f"{cls_name.capitalize()} #{tid}  {float(conf):.2f}"))
         return frame_detections
 
+    def _privacy_setup(self):
+        """Reads the privacy options and builds the detector (None if neither faces nor plates are selected)."""
+        faces, plates, carfaces = self._want_faces(), self._want_plates(), self._want_carfaces()
+        self._pcfg = {"face_pad": self._setting("face_pad_var", 25, True) / 100.0, "plate_pad": self._setting("plate_pad_var", 15, True) / 100.0}
+        if not (faces or plates or carfaces):
+            return None
+        self.status_var.set("Status: Loading face / license plate detectors...")
+        region = "vehicles" if (self._is_auto() or self.plate_region_var.get() == "in vehicles") else "frame"
+        imgsz = self._setting("plate_roi_imgsz_var", 640, True) if region == "vehicles" else self._setting("plate_imgsz_var", 1280, True)
+        return PrivacyDetector(faces, plates, self._setting("face_conf_var", 0.65), self._setting("plate_conf_var", 0.20), imgsz,
+                               self.device_var.get(), region=region, status=self.status_var.set,
+                               min_plate_h=self._setting("plate_min_h_var", 25, True), min_plate_area=self._setting("plate_min_area_var", 200, True),
+                               min_face_h=self._setting("face_min_h_var", 20, True), min_face_area=self._setting("face_min_area_var", 150, True),
+                               face_device=self.face_device_var.get(), carfaces=carfaces,
+                               carface_max_pct=self._setting("carface_max_pct_var", 35.0),
+                               carplate_max_pct=self._setting("carplate_max_pct_var", 50.0))
+
+    def _plate_roi_mode(self):
+        """True: plates are searched inside the detected vehicles (the vehicle detector then runs even if vehicles are not blurred)."""
+        return self._want_plates() and (self._is_auto() or self.plate_region_var.get() == "in vehicles")
+
+    def _is_auto(self):
+        return self.vehicles_var.get() == "auto"
+
+    def _want_faces(self):
+        return self.persons_var.get() == "faces only"
+
+    def _want_plates(self):
+        return self.vehicles_var.get() in ("license plates only", "auto")
+
+    def _want_carfaces(self):
+        return self._is_auto()
+
+    def _auto_big_h(self, frame_height):
+        """Height in pixels from which a vehicle is blurred as a whole in auto mode (None = never, setting above 100 %)."""
+        if not self._is_auto():
+            return None
+        pct = self._setting("auto_size_pct_var", 30.0)
+        return None if pct > 100 else max(1, int(frame_height * pct / 100.0))
+
+    def collect_privacy(self, pdet, frame, frame_idx, width, height, key_prefix, track_history, unique_tracks, track_conf=None, vehicles=None):
+        """Runs the face / plate detectors on one frame and stores padded boxes in track_history (same format as persons/vehicles)."""
+        frame_detections = []
+        for kind, tid, (x1, y1, x2, y2), conf in pdet.detect(frame, vehicles, frame_idx):
+            bw, bh = x2 - x1, y2 - y1
+            if bw < 4 or bh < 4:
+                continue
+            pad = self._pcfg["face_pad"] if kind in ("face", "carface") else self._pcfg["plate_pad"]
+            px, py = max(2, int(bw * pad)), max(2, int(bh * pad))
+            x1, y1, x2, y2 = max(0, x1 - px), max(0, y1 - py), min(width, x2 + px), min(height, y2 + py)
+            key = f"{key_prefix}{kind}_{tid}"
+            unique_tracks.add(f"{key_prefix}{kind}{tid}")
+            track_history.setdefault(key, []).append((frame_idx, x1, y1, x2 - x1, y2 - y1))
+            if track_conf is not None:
+                rec = track_conf.setdefault(key, [0.0, 0])
+                rec[0] = max(rec[0], conf)
+                rec[1] += 1
+            frame_detections.append(((x1, y1, x2, y2), f"{kind.capitalize()} #{tid}  {conf:.2f}"))
+        return frame_detections
+
+    def _targets_and_checks(self):
+        """COCO classes to blur as whole objects (Persons = yes / Vehicles = yes). 'faces only' and 'license plates only'
+        are handled by the privacy detectors and blur no whole person / vehicle. Returns (classes, error_text)."""
+        classes = []
+        if self.persons_var.get() == "yes":
+            classes.append(0)
+        if self.vehicles_var.get() == "yes":
+            classes += [1, 2, 3, 5, 7]
+        if not classes and not (self._want_faces() or self._want_plates() or self._want_carfaces()):
+            return classes, "Persons and Vehicles are both set to 'no' - nothing to do."
+        return classes, None
+
     def reset_tracker(self, model):
         """Forget all tracks so IDs from the previous frame range cannot leak into the next one."""
+        if model is None:
+            return
         pred = getattr(model, "predictor", None)
         done = False
         for t in (getattr(pred, "trackers", None) or []):
@@ -2667,30 +3596,52 @@ class BlurApp:
         if not done:
             model.predictor = None      # forces a clean tracker on the next model.track() call
 
+    def _ask_media_folder(self, missing, project_path):
+        """Asks for the folder of the source videos (from the worker thread, the dialogs run in the GUI thread).
+        Returns the folder, or None if the user cancels."""
+        result, done = {}, threading.Event()
+
+        def ask():
+            try:
+                names = [os.path.basename(m) for m in missing]
+                shown = "\n".join(names[:8]) + ("\n..." if len(names) > 8 else "")
+                messagebox.showinfo("Source videos not found",
+                                    "The videos referenced by the project were not found - neither at the stored location nor in the "
+                                    "folder of the project file (%s) and its sub-folders:\n\n%s\n\nPlease select the folder that contains them."
+                                    % (os.path.dirname(os.path.abspath(project_path)), shown))
+                d = filedialog.askdirectory(title="Folder containing: " + ", ".join(names[:3]))
+                if d:
+                    result["dir"] = d
+                    self.media_dir_var.set(d)
+                    self.save_current_settings(silent=True)
+            finally:
+                done.set()
+
+        self.root.after(0, ask)
+        done.wait()
+        return result.get("dir")
+
     def process_timeline_task(self):
         """Timeline mode: anonymize an existing, already cut Kdenlive project."""
         try:
             project_path = self.input_path.get()
             output_path = self.output_path.get()
             media_dir = self.media_dir_var.get().strip() or None
-            mode = self.mode_var.get()
             device_choice = self.device_var.get()
             conf = self.conf_var.get()
             imgsz = self.imgsz_var.get()
             tail_buffer = self.tail_buffer_var.get()
+            head_buffer = self.head_buffer_var.get()
             join_gap = self._int_setting(self.join_gap_var, 20)
             fcfg = self._read_filters()
 
-            if mode == "persons":
-                target_classes = [0]
-            elif mode == "vehicles":
-                target_classes = [1, 2, 3, 5, 7]
-            else:
-                target_classes = [0, 1, 2, 3, 5, 7]
+            target_classes, problem = self._targets_and_checks()
+            if problem:
+                raise Exception(problem)
 
             opts = ka.Options(blur_strength=self.blur_strength_var.get(), blur_type=self.blur_type_var.get(),
                               kdenlive_id=self.kdenlive_id_var.get(), existing=self.existing_var.get(),
-                              thin_pct=self._float_setting(self.thin_pct_var, 4.0))
+                              thin_pct=self._float_setting(self.thin_pct_var, 4.0), interpolation=self.kf_interp_var.get())
 
             self.status_var.set("Status: Reading project and planning the frame ranges that are really used...")
             proj = ka.KdenliveProject(project_path)
@@ -2712,18 +3663,31 @@ class BlurApp:
                 raise Exception("Nothing to analyse. No video clips were found in the selected time range on the video tracks, "
                                 "or all of them already have a tracker effect (see 'Existing Tracker Effects').")
             missing = sorted({it[0] for it in schedule if not os.path.exists(it[0])})
-            if missing:
-                raise Exception("Source video(s) not found:\n" + "\n".join(missing[:5]) +
-                                "\n\nSet 'Media Folder' to the folder that contains them.")
+            while missing:
+                # the folder of the project file and its sub-folders were searched already: now ask the user
+                chosen = self._ask_media_folder(missing, project_path)
+                if not chosen:
+                    raise Exception("Source video(s) not found:\n" + "\n".join(missing[:5]) +
+                                    "\n\nThe folder of the project file was searched, too. Set 'Media Folder' to the folder that contains them.")
+                media_dir = chosen
+                schedule, skipped, kept = proj.plan_schedule(media_dir=media_dir, existing=opts.existing, window=window)
+                missing = sorted({it[0] for it in schedule if not os.path.exists(it[0])})
             total_to_scan = sum(b - a + 1 for _, a, b, _ in schedule)
             last_frame_tl = window[1] if (window and window[1] is not None) else proj.timeline_end_frame()
             end_ts = ka.format_clock(last_frame_tl / proj.fps)
 
-            model = self.load_yolo_model()
+            roi_mode = self._plate_roi_mode()
+            detect_classes = sorted(set(target_classes) | ({2, 3, 5, 7} if roi_mode else set()))
+            detect_conf = min(conf, 0.30) if roi_mode else conf
+            model = self.load_yolo_model() if detect_classes else None
+            pdet = self._privacy_setup()
+            roi_mem = _VehicleRoiMemory(tail_buffer if roi_mode else 0)
+            self._big_state = {}
             if sys.platform.startswith("linux"):
                 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "hw_accel;vaapi"       # VAAPI exists on Linux only
 
             tracks_by_path = {}
+            sizes_by_path = {}
             conf_by_path = {}
             range_count = {}
             unique_tracks = set()
@@ -2744,23 +3708,36 @@ class BlurApp:
                 width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                 height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
                 preview_interval = self.get_preview_frames(fps)
+                sizes_by_path[path] = (width, height)
                 track_history = tracks_by_path.setdefault(path, {})
                 track_conf = conf_by_path.setdefault(path, {})
                 ri = range_count.get(path, 0)
                 range_count[path] = ri + 1
 
                 self.reset_tracker(model)
-                cap.set(cv2.CAP_PROP_POS_FRAMES, a)
+                if pdet:
+                    pdet.reset()
+                roi_mem.reset()
+                reader = _TimedReader(cap, proj.fps)
+                reader.seek(a)
                 frame_idx = a
                 while frame_idx <= b:
                     if self.cancel_event.is_set():
                         cancelled = True
                         break
-                    ret, frame = cap.read()
-                    if not ret:
+                    ret, frame, number = reader.read()
+                    if not ret or number > b:
                         break
-                    results = model.track(frame, persist=True, conf=conf, imgsz=imgsz, classes=target_classes, device=device_choice, verbose=False)[0]
-                    frame_detections = self.collect_detections(results, frame_idx, width, height, f"r{ri}_", track_history, unique_tracks, track_conf)
+                    frame_idx = number                                    # position by time stamp, as Kdenlive shows it
+                    frame_detections, rois = [], []
+                    if model is not None:
+                        results = model.track(frame, persist=True, conf=detect_conf, imgsz=imgsz, classes=detect_classes, device=device_choice, verbose=False)[0]
+                        frame_detections = self.collect_detections(results, frame_idx, width, height, f"r{ri}_", track_history, unique_tracks, track_conf,
+                                                                   roi_out=rois if roi_mode else None, blur_classes=set(target_classes) if roi_mode else None,
+                                                                   blur_conf=conf if roi_mode else None, big_vehicle_h=self._auto_big_h(height))
+                    if pdet:
+                        rois = roi_mem.update(rois, frame_idx, width, height)
+                        frame_detections += self.collect_privacy(pdet, frame, frame_idx, width, height, f"r{ri}_", track_history, unique_tracks, track_conf, vehicles=rois)
                     tl_now = proj.timeline_frame(path, frame_idx)
                     if tl_now is not None:
                         last_tl = tl_now
@@ -2775,7 +3752,7 @@ class BlurApp:
                         hours, mins = divmod(mins, 60)
                         eta_str = f"{hours:02d}:{mins:02d}:{secs:02d}" if hours > 0 else f"{mins:02d}:{secs:02d}"
                         tl_ts = ka.format_clock((last_tl or 0) / proj.fps)
-                        src_ts = ka.format_clock(frame_idx / fps)
+                        src_ts = ka.format_clock(frame_idx / proj.fps)
                         self.status_var.set(f"Timeline [{tl_ts} / {end_ts}] | {os.path.basename(path)} @ {src_ts} | "
                                             f"{done}/{total_to_scan} frames | {fps_proc:.1f} fps")
                         self.counts_var.set(f"Detections (Unique Tracks): {len(unique_tracks)}")
@@ -2784,6 +3761,11 @@ class BlurApp:
 
                     if preview_interval and done % preview_interval == 0:
                         self.root.after(0, lambda f=frame.copy(), d=frame_detections: self.update_preview_image(f, d))
+                if reader.missing:
+                    proj.warnings.append("%s: %d frame(s) are missing in the video file around the scanned range - the boxes are placed "
+                                         "by time stamp, as Kdenlive shows the video." % (os.path.basename(path), reader.missing))
+                if not reader.stamps:
+                    proj.warnings.append("%s has no usable time stamps - frames were counted instead." % os.path.basename(path))
                 cap.release()
                 if cancelled:
                     break
@@ -2793,7 +3775,9 @@ class BlurApp:
                 tc = conf_by_path.get(path_, {})
                 joins += ka.consolidate_tracks(th, join_gap, conf=tc)            # first join fragments of one object ...
                 removed += ka.confirm_tracks(th, tc, fcfg["confirm_conf"], fcfg["min_track_len"])   # ... drop what was never seen clearly ...
-                ka.extend_tails(th, tail_buffer)                                  # ... then add the tail
+                ka.split_track_gaps(th, max(join_gap, 3))                         # large vehicles: one effect per visible stretch
+                ka.extend_heads(th, head_buffer)                                  # ... then add the lead (before the first detection) ...
+                ka.extend_tails(th, tail_buffer)                                  # ... and the tail
 
             if cancelled and done == 0:
                 self.status_var.set("Status: Cancelled before anything was processed - nothing saved.")
@@ -2803,7 +3787,7 @@ class BlurApp:
             self.counts_var.set(f"Detections (Unique Tracks): {len(unique_tracks)}")
             self.eta_var.set("Estimated Time Remaining: Stopped" if cancelled else "Estimated Time Remaining: Complete!")
             self.status_var.set("Status: Inserting blur filters into the project timeline...")
-            stats = proj.apply_tracks(tracks_by_path, opts, media_dir=media_dir, window=window)
+            stats = proj.apply_tracks(tracks_by_path, opts, media_dir=media_dir, window=window, sizes_by_path=sizes_by_path)
             proj.save(output_path)
 
             lines = [f"Clips on video tracks: {stats['clips']}",
@@ -2849,24 +3833,27 @@ class BlurApp:
             video_path = self.input_path.get()
             output_path = self.output_path.get()
             
-            mode = self.mode_var.get()
             export_mode = self.export_mode_var.get()
             device_choice = self.device_var.get()
             conf = self.conf_var.get()
             imgsz = self.imgsz_var.get()
             tail_buffer = self.tail_buffer_var.get()
+            head_buffer = self.head_buffer_var.get()
             join_gap = self._int_setting(self.join_gap_var, 20)
             fcfg = self._read_filters()
             blur_intensity = self.blur_strength_var.get()
 
-            if mode == "persons":
-                target_classes = [0]
-            elif mode == "vehicles":
-                target_classes = [1, 2, 3, 5, 7]
-            else:
-                target_classes = [0, 1, 2, 3, 5, 7]
+            target_classes, problem = self._targets_and_checks()
+            if problem:
+                raise Exception(problem)
 
-            model = self.load_yolo_model()
+            roi_mode = self._plate_roi_mode()
+            detect_classes = sorted(set(target_classes) | ({2, 3, 5, 7} if roi_mode else set()))
+            detect_conf = min(conf, 0.30) if roi_mode else conf
+            model = self.load_yolo_model() if detect_classes else None
+            pdet = self._privacy_setup()
+            roi_mem = _VehicleRoiMemory(tail_buffer if roi_mode else 0)
+            self._big_state = {}
 
             if sys.platform.startswith("linux"):
                 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "hw_accel;vaapi"       # VAAPI exists on Linux only
@@ -2908,8 +3895,15 @@ class BlurApp:
                 if not ret:
                     break
                 
-                results = model.track(frame, persist=True, conf=conf, imgsz=imgsz, classes=target_classes, device=device_choice, verbose=False)[0]
-                frame_detections = self.collect_detections(results, frame_idx, width, height, "", track_history, unique_tracks, track_conf)
+                frame_detections, rois = [], []
+                if model is not None:
+                    results = model.track(frame, persist=True, conf=detect_conf, imgsz=imgsz, classes=detect_classes, device=device_choice, verbose=False)[0]
+                    frame_detections = self.collect_detections(results, frame_idx, width, height, "", track_history, unique_tracks, track_conf,
+                                                               roi_out=rois if roi_mode else None, blur_classes=set(target_classes) if roi_mode else None,
+                                                               blur_conf=conf if roi_mode else None, big_vehicle_h=self._auto_big_h(height))
+                if pdet:
+                    rois = roi_mem.update(rois, frame_idx, width, height)
+                    frame_detections += self.collect_privacy(pdet, frame, frame_idx, width, height, "", track_history, unique_tracks, track_conf, vehicles=rois)
 
                 frame_idx += 1
 
@@ -2947,16 +3941,9 @@ class BlurApp:
             # --- Join fragments of one object, then apply the tail buffer ---
             ka.consolidate_tracks(track_history, join_gap, conf=track_conf)
             ka.confirm_tracks(track_history, track_conf, fcfg["confirm_conf"], fcfg["min_track_len"])
-            if tail_buffer > 0:
-                for track_key, coords in track_history.items():
-                    if not coords:
-                        continue
-                    coords.sort(key=lambda x: x[0])
-                    last_f, lx, ly, lw, lh = coords[-1]
-                    for extra_f in range(1, tail_buffer + 1):
-                        ext_f = last_f + extra_f
-                        if ext_f <= end_frame:
-                            coords.append((ext_f, lx, ly, lw, lh))
+            ka.split_track_gaps(track_history, max(join_gap, 3))
+            ka.extend_heads(track_history, head_buffer)
+            ka.extend_tails(track_history, tail_buffer)
 
             self.counts_var.set(f"Detections (Unique Tracks): {len(unique_tracks)}")
             self.eta_var.set("Estimated Time Remaining: Complete!")

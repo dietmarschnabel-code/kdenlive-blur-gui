@@ -1,5 +1,5 @@
 Name:           kdenlive-blur-gui
-Version:        1.0.3
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        Detect, track and blur people and vehicles in Kdenlive projects
 License:        AGPL-3.0-or-later
@@ -54,5 +54,5 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/kdenlive-blur-gui.des
 %{_datadir}/icons/hicolor/*/apps/autoblur-gui.png
 
 %changelog
-* Sun Nov 01 2026 Dietmar Schnabel <dietmar.schnabel<at>gmail.com> - 1.0.0-1
+* Sun Nov 01 2026 Dietmar Schnabel <dschnabel64@gmail.com> - 1.0.0-1
 - Initial package
